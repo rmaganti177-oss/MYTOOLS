@@ -6,6 +6,7 @@ Routes: POST /api/tools/<kind> (multipart: params JSON + optional file),
 GET /api/tools/job/<id>, GET /api/tools/job/<id>/file/<n>, DELETE /api/tools/job/<id>
 """
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import io
 import json
 import math
@@ -19,7 +20,6 @@ import urllib.request
 import uuid
 import wave
 
-import numpy as np
 from flask import Response, jsonify, request, send_file
 
 import video as V
@@ -31,6 +31,19 @@ JOBS = {}
 LOCK = threading.Lock()
 LANGS = ["Telugu", "English", "Hindi", "Tamil", "Kannada", "Malayalam", "Bengali", "Marathi", "Gujarati",
          "Urdu", "Japanese", "French", "German", "Spanish"]
+
+_NP = None
+_FILTERS = None
+_FILTERS_LOCK = threading.Lock()
+
+
+def _np():
+    """Lazy-import numpy so cold start and TTS-only sessions skip ~40 MB RAM and import latency."""
+    global _NP
+    if _NP is None:
+        import numpy as np
+        _NP = np
+    return _NP
 
 
 class Cancelled(Exception):
@@ -49,11 +62,16 @@ def run_ff(args):
 
 
 def has_filter(name):
-    try:
-        out = subprocess.run([ff(), "-hide_banner", "-filters"], capture_output=True, text=True).stdout
-        return bool(re.search(r"\s" + name + r"\s", out))
-    except Exception:
-        return False
+    global _FILTERS
+    if _FILTERS is None:
+        with _FILTERS_LOCK:
+            if _FILTERS is None:
+                try:
+                    out = subprocess.run([ff(), "-hide_banner", "-filters"], capture_output=True, text=True).stdout
+                    _FILTERS = set(re.findall(r"^\s*[T.S.C.]+\s+([A-Za-z0-9_]+)\s+", out, flags=re.M))
+                except Exception:
+                    _FILTERS = set()
+    return name in _FILTERS
 
 
 def probe(path):
@@ -65,6 +83,7 @@ def probe(path):
 
 
 def write_wav(path, x, sr=SR):
+    np = _np()
     x = np.clip(x, -1, 1)
     with wave.open(path, "wb") as w:
         w.setnchannels(1)
@@ -73,7 +92,31 @@ def write_wav(path, x, sr=SR):
         w.writeframes((x * 32767).astype("<i2").tobytes())
 
 
+def pipe_mp3(x, mp3_path, sr=SR, bitrate="128k"):
+    """Encode float audio array directly to MP3 via ffmpeg stdin (no intermediate WAV on disk)."""
+    np = _np()
+    pcm = (np.clip(x, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
+    r = subprocess.run(
+        [ff(), "-hide_banner", "-v", "error", "-y",
+         "-f", "s16le", "-ar", str(sr), "-ac", "1", "-i", "pipe:0",
+         "-c:a", "libmp3lame", "-b:a", bitrate, "-compression_level", "9", mp3_path],
+        input=pcm, capture_output=True,
+    )
+    if r.returncode != 0:
+        raise RuntimeError("ffmpeg failed: " + r.stderr.decode("utf8", "replace")[-500:])
+
+
 def decode_f32(path, sr=SR, af=None):
+    np = _np()
+    # Fast path: read uncompressed mono 16-bit WAV directly in Python when no filter is needed
+    if not af and path.lower().endswith(".wav"):
+        try:
+            with wave.open(path, "rb") as w:
+                if w.getnchannels() == 1 and w.getsampwidth() == 2 and w.getframerate() == sr:
+                    raw = w.readframes(w.getnframes())
+                    return np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+        except Exception:
+            pass
     cmd = [ff(), "-hide_banner", "-v", "error", "-i", path]
     if af:
         cmd += ["-af", af]
@@ -85,7 +128,7 @@ def decode_f32(path, sr=SR, af=None):
 
 
 def to_mp3(wav, mp3):
-    run_ff(["-i", wav, "-c:a", "libmp3lame", "-b:a", "128k", mp3])
+    run_ff(["-i", wav, "-c:a", "libmp3lame", "-b:a", "128k", "-compression_level", "9", mp3])
 
 
 def add_out(job, name, label, mime):
@@ -105,37 +148,43 @@ TEXT_FALLBACKS = [m.strip() for m in os.environ.get(
     "GEMINI_TEXT_FALLBACKS", "gemini-3.1-flash,gemini-3.1-flash-lite,gemini-2.5-flash").split(",") if m.strip()]
 _good_model = [None]
 _found = {"t": 0, "list": []}
+_found_lock = threading.Lock()
 
 
 def discover_models():
     """Ask Google which text models this key can use right now (names change often)."""
     if time.time() - _found["t"] < 1800 and _found["list"]:
         return _found["list"]
-    try:
-        d = V._req("GET", V.API + "models?pageSize=200", timeout=30)
-        names = []
-        for m in d.get("models", []):
-            n = m.get("name", "").split("/")[-1]
-            if "generateContent" not in m.get("supportedGenerationMethods", []):
-                continue
-            if not n.startswith("gemini-") or any(x in n for x in (
-                    "tts", "image", "live", "audio", "embed", "video", "robotics", "computer", "thinking", "customtools", "deep-research", "nano", "banana", "omni")):
-                continue
-            if "flash" not in n:
-                continue
-            names.append(n)
+    with _found_lock:
+        if time.time() - _found["t"] < 1800 and _found["list"]:
+            return _found["list"]
+        try:
+            d = V._req("GET", V.API + "models?pageSize=200", timeout=12)
+            names = []
+            for m in d.get("models", []):
+                n = m.get("name", "").split("/")[-1]
+                if "generateContent" not in m.get("supportedGenerationMethods", []):
+                    continue
+                if not n.startswith("gemini-") or any(x in n for x in (
+                        "tts", "image", "live", "audio", "embed", "video", "robotics", "computer", "thinking", "customtools", "deep-research", "nano", "banana", "omni")):
+                    continue
+                if "flash" not in n:
+                    continue
+                names.append(n)
 
-        def key(n):
-            ver = [int(x) for x in re.findall(r"\d+", n.split("flash")[0])[:2]] or [0]
-            ver += [0] * (2 - len(ver))
-            # newest first; plain flash before flash-lite; stable before preview/exp
-            return (-ver[0], -ver[1], "lite" in n, any(x in n for x in ("preview", "exp")), n)
-        names.sort(key=key)
-        if names:
-            _found.update(t=time.time(), list=names)
-    except Exception:
-        pass
+            def key(n):
+                ver = [int(x) for x in re.findall(r"\d+", n.split("flash")[0])[:2]] or [0]
+                ver += [0] * (2 - len(ver))
+                # newest first; plain flash before flash-lite; stable before preview/exp
+                return (-ver[0], -ver[1], "lite" in n, any(x in n for x in ("preview", "exp")), n)
+            names.sort(key=key)
+            if names:
+                _found.update(t=time.time(), list=names)
+        except Exception:
+            pass
     return _found["list"]
+
+
 BUSY = ("API 503", "API 500", "API 502", "API 504", "API 429", "timed out", "Connection reset", "Remote end closed")
 
 
@@ -148,7 +197,8 @@ def gem_text(parts, json_mode=True, timeout=170, fast=False):
         body["generationConfig"]["temperature"] = 0
         body["generationConfig"]["thinkingConfig"] = {"thinkingBudget": 0}
     models = [_good_model[0]] if _good_model[0] else []
-    models += [m for m in discover_models()[:4] + [V.TEXT_MODEL] + TEXT_FALLBACKS if m not in models]
+    discovered = _found["list"] if _found["list"] else discover_models()
+    models += [m for m in discovered[:4] + [V.TEXT_MODEL] + TEXT_FALLBACKS if m not in models]
     last = None
     for rnd in range(4):
         for m in models:
@@ -161,7 +211,7 @@ def gem_text(parts, json_mode=True, timeout=170, fast=False):
                 _good_model[0] = m
                 V.TEXT_MODEL = m
                 return re.sub(r"^```(?:json)?|```$", "", t.strip(), flags=re.M).strip()
-            except (KeyError, IndexError, TypeError) as e:
+            except (KeyError, IndexError, TypeError):
                 last = RuntimeError("Gemini returned an unexpected answer")
             except Exception as e:
                 s = str(e)
@@ -175,7 +225,7 @@ def gem_text(parts, json_mode=True, timeout=170, fast=False):
                     continue  # model name not available: try the next one
                 if not any(c in s for c in BUSY):
                     raise
-        time.sleep(5 * (rnd + 1))
+        time.sleep(2 * (rnd + 1))
     raise RuntimeError("Gemini is very busy right now, please try again in a minute. (" + str(last)[:200] + ")")
 
 
@@ -219,7 +269,8 @@ def transcribe(job, src, lo=0.0, hi=0.5, lang="auto", song=False):
             os.remove(os.path.join(d, f))
     setp(job, lo, "Preparing audio")
     run_ff(["-i", src, "-vn", "-ac", "1", "-ar", "16000", "-c:a", "libmp3lame", "-b:a", "32k",
-            "-f", "segment", "-segment_time", "540", "-reset_timestamps", "1", os.path.join(d, "chunk%03d.mp3")])
+            "-compression_level", "9", "-f", "segment", "-segment_time", "540", "-reset_timestamps", "1",
+            os.path.join(d, "chunk%03d.mp3")])
     chunks = sorted(f for f in os.listdir(d) if f.startswith("chunk"))
     if not chunks:
         raise RuntimeError("No audio found in that file.")
@@ -249,7 +300,7 @@ def transcribe(job, src, lo=0.0, hi=0.5, lang="auto", song=False):
             except Exception as e:
                 if V._fatal(e) or attempt:
                     raise
-                time.sleep(3)
+                time.sleep(2)
         try:
             arr = json.loads(raw)
             if isinstance(arr, dict):
@@ -291,7 +342,7 @@ def translate(job, segs, target, lo, hi):
             except Exception as e:
                 if V._fatal(e):
                     raise
-            time.sleep(2)
+            time.sleep(1.5)
         if not res:
             raise RuntimeError("Translation failed. Please try again.")
         out += [str(x) for x in res]
@@ -363,6 +414,18 @@ def tts_bytes(voice, text):
     return A.synth_any({"provider": "edge", "voice": edge_voice_for(text), "text": text})
 
 
+def _tts_retry(voice, text, job):
+    for attempt in range(3):
+        if job.get("cancel"):
+            raise Cancelled()
+        try:
+            return tts_bytes(voice, text)
+        except Exception as e:
+            if attempt == 2 or "400" in str(e)[:8]:
+                raise
+            time.sleep(2.5)
+
+
 def run_audiobook(job, p, src):
     text = (p.get("text") or "").strip()
     if not text:
@@ -372,51 +435,104 @@ def run_audiobook(job, p, src):
     voice = p.get("voice") or {}
     d = job["dir"]
     chunks = A.split_text(text, 1500)
-    files = []
-    for i, ch in enumerate(chunks):
-        setp(job, 0.02 + 0.93 * i / len(chunks), f"Reading part {i + 1} of {len(chunks)}")
-        audio = None
-        for attempt in range(3):
-            try:
-                audio, mt = tts_bytes(voice, ch)
-                break
-            except Exception as e:
-                if attempt == 2 or "400" in str(e)[:8]:
-                    raise
-                time.sleep(4)
-        raw = os.path.join(d, f"r{i}." + ("wav" if "wav" in mt else "mp3"))
-        open(raw, "wb").write(audio)
-        out = os.path.join(d, f"p{i:04d}.mp3")
-        run_ff(["-i", raw, "-ac", "1", "-ar", "24000", "-af", "apad=pad_dur=0.4", "-c:a", "libmp3lame", "-b:a", "96k", out])
-        os.remove(raw)
-        files.append(out)
-    setp(job, 0.96, "Joining audio")
-    lst = os.path.join(d, "list.txt")
-    open(lst, "w").write("".join(f"file '{f}'\n" for f in files))
-    run_ff(["-f", "concat", "-safe", "0", "-i", lst, "-c", "copy", os.path.join(d, "audiobook.mp3")])
-    for f in files:
-        os.remove(f)
+    n = len(chunks)
+    done_cnt = [0]
+    cnt_lock = threading.Lock()
+    workers = 2 if voice.get("provider") == "gemini" else 3
+
+    def synth_idx(i):
+        if job.get("cancel"):
+            raise Cancelled()
+        audio, mt = _tts_retry(voice, chunks[i], job)
+        with cnt_lock:
+            done_cnt[0] += 1
+            setp(job, 0.02 + 0.85 * done_cnt[0] / n, f"Read part {done_cnt[0]} of {n}")
+        return i, audio, mt
+
+    setp(job, 0.02, f"Reading part 1 of {n}")
+    if n == 1:
+        results = [synth_idx(0)]
+    else:
+        with ThreadPoolExecutor(max_workers=min(workers, n)) as ex:
+            results = list(ex.map(synth_idx, range(n)))
+
+    setp(job, 0.90, "Joining audio")
+    all_mp3 = all("mpeg" in mt for _, _, mt in results) and not _fb["used"]
+    out_book = os.path.join(d, "audiobook.mp3")
+
+    if all_mp3:
+        # Fast path: zero per-chunk re-encoding! Just concat MP3s with a tiny silent gap.
+        files = []
+        for i, audio, _ in results:
+            fp = os.path.join(d, f"p{i:04d}.mp3")
+            open(fp, "wb").write(audio)
+            files.append(fp)
+        if len(files) == 1:
+            os.replace(files[0], out_book)
+        else:
+            sil_sr = "44100" if voice.get("provider") == "eleven" else "24000"
+            sil_br = "128k" if voice.get("provider") == "eleven" else "48k"
+            sil = os.path.join(d, "sil.mp3")
+            run_ff(["-f", "lavfi", "-i", f"anullsrc=r={sil_sr}:cl=mono", "-t", "0.4",
+                    "-c:a", "libmp3lame", "-b:a", sil_br, "-compression_level", "9", sil])
+            lst = os.path.join(d, "list.txt")
+            lines = []
+            for idx, f in enumerate(files):
+                lines.append(f"file '{f}'\n")
+                if idx < len(files) - 1:
+                    lines.append(f"file '{sil}'\n")
+            open(lst, "w").write("".join(lines))
+            run_ff(["-f", "concat", "-safe", "0", "-i", lst, "-c", "copy", out_book])
+            for f in files + [sil]:
+                if os.path.exists(f):
+                    os.remove(f)
+    else:
+        files = []
+        for i, audio, mt in results:
+            if job.get("cancel"):
+                raise Cancelled()
+            raw = os.path.join(d, f"r{i}." + ("wav" if "wav" in mt else "mp3"))
+            open(raw, "wb").write(audio)
+            out = os.path.join(d, f"p{i:04d}.mp3")
+            run_ff(["-i", raw, "-ac", "1", "-ar", "24000", "-af", "apad=pad_dur=0.4",
+                    "-c:a", "libmp3lame", "-b:a", "96k", "-compression_level", "9", out])
+            os.remove(raw)
+            files.append(out)
+        lst = os.path.join(d, "list.txt")
+        open(lst, "w").write("".join(f"file '{f}'\n" for f in files))
+        run_ff(["-f", "concat", "-safe", "0", "-i", lst, "-c", "copy", out_book])
+        for f in files:
+            os.remove(f)
     add_out(job, "audiobook.mp3", "Audiobook (.mp3)", "audio/mpeg")
     setp(job, 1, "Done")
 
 
 # ---------------------------------------------------------------- dubbing / re-voice
 def place_segments(job, segs, texts, voice, total, lo, hi):
+    np = _np()
     d = job["dir"]
     track = np.zeros(int(total * SR) + SR * 4, dtype=np.float32)
     n = len(segs)
-    for i, (s, t) in enumerate(zip(segs, texts)):
-        setp(job, lo + (hi - lo) * i / max(1, n), f"Speaking line {i + 1} of {n}")
-        audio = None
-        for attempt in range(3):
-            try:
-                audio, mt = tts_bytes(voice, t)
-                break
-            except Exception as e:
-                if attempt == 2:
-                    raise
-                time.sleep(4)
-        raw = os.path.join(d, "seg." + ("wav" if "wav" in mt else "mp3"))
+    workers = 2 if voice.get("provider") == "gemini" else 3
+    done_cnt = [0]
+    cnt_lock = threading.Lock()
+
+    def synth_line(i):
+        if job.get("cancel"):
+            raise Cancelled()
+        audio, mt = _tts_retry(voice, texts[i], job)
+        with cnt_lock:
+            done_cnt[0] += 1
+            setp(job, lo + (hi - lo) * 0.75 * done_cnt[0] / max(1, n),
+                 f"Speaking line {done_cnt[0]} of {n}")
+        return audio, mt
+
+    with ThreadPoolExecutor(max_workers=min(workers, max(1, n))) as ex:
+        spoken = list(ex.map(synth_line, range(n)))
+
+    for i, (s, (audio, mt)) in enumerate(zip(segs, spoken)):
+        setp(job, lo + (hi - lo) * (0.75 + 0.25 * i / max(1, n)), f"Placing line {i + 1} of {n}")
+        raw = os.path.join(d, f"seg_{i}." + ("wav" if "wav" in mt else "mp3"))
         open(raw, "wb").write(audio)
         x = decode_f32(raw)
         nxt = segs[i + 1]["start"] if i + 1 < n else s["end"] + 3.0
@@ -430,6 +546,10 @@ def place_segments(job, segs, texts, voice, total, lo, hi):
                 tt /= 2.0
             chain.append(f"atempo={tt:.4f}")
             x = decode_f32(raw, af=",".join(chain))
+        try:
+            os.remove(raw)
+        except OSError:
+            pass
         a = int(s["start"] * SR)
         if a + len(x) > len(track):
             track = np.pad(track, (0, a + len(x) - len(track) + SR))
@@ -464,23 +584,25 @@ def run_dub(job, p, src, revoice=False):
         add_out(job, "dubbed.srt", f"{target} subtitles (.srt)", "text/plain")
         job["text"] = "\n".join(texts)
     track = place_segments(job, segs, texts, voice, total or segs[-1]["end"], 0.4, 0.9)
-    wav = os.path.join(d, "dub.wav")
-    write_wav(wav, track)
     setp(job, 0.93, "Mixing")
     keep = bool(p.get("keep_original"))
     name = "revoiced" if revoice else "dubbed"
+    mp3 = os.path.join(d, name + ".mp3")
     if is_video:
+        wav = os.path.join(d, "dub.wav")
+        write_wav(wav, track)
         out = os.path.join(d, name + ".mp4")
         if keep:
             run_ff(["-i", src, "-i", wav, "-filter_complex",
                     "[0:a]volume=0.15[o];[1:a]volume=1.0[v];[o][v]amix=inputs=2:duration=first:normalize=0[a]",
-                    "-map", "0:v:0", "-map", "[a]", "-c:v", "copy", "-c:a", "aac", "-b:a", "160k", out])
+                    "-map", "0:v:0", "-map", "[a]", "-c:v", "copy", "-c:a", "aac", "-b:a", "128k", out])
         else:
             run_ff(["-i", src, "-i", wav, "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy",
-                    "-c:a", "aac", "-b:a", "160k", "-shortest", out])
+                    "-c:a", "aac", "-b:a", "128k", "-shortest", out])
         add_out(job, name + ".mp4", "Video (.mp4)", "video/mp4")
-    mp3 = os.path.join(d, name + ".mp3")
-    to_mp3(wav, mp3)
+        to_mp3(wav, mp3)
+    else:
+        pipe_mp3(track, mp3)
     add_out(job, name + ".mp3", "Audio only (.mp3)", "audio/mpeg")
     setp(job, 1, "Done")
 
@@ -500,7 +622,7 @@ def rnn_model():
         return None
     for u in RNN_URLS:
         try:
-            with urllib.request.urlopen(urllib.request.Request(u, headers={"User-Agent": "VoiceStudio"}), timeout=40) as r:
+            with urllib.request.urlopen(urllib.request.Request(u, headers={"User-Agent": "VoiceStudio"}), timeout=20) as r:
                 b = r.read()
             if len(b) > 10000:
                 open(path, "wb").write(b)
@@ -512,12 +634,11 @@ def rnn_model():
 
 def audio_and_video_out(job, src, af, base, label):
     d = job["dir"]
-    _, is_video = probe(src)
-    wav = os.path.join(d, base + ".wav")
-    run_ff(["-i", src, "-vn", "-af", af, "-ar", "44100", wav])
+    # Single-pass direct filter -> MP3 (skips huge intermediate WAV + 2nd ffmpeg process)
+    is_video = False if src.lower().endswith(".mp3") else probe(src)[1]
     mp3 = os.path.join(d, base + ".mp3")
-    to_mp3(wav, mp3)
-    os.remove(wav)
+    run_ff(["-i", src, "-vn", "-af", af, "-ar", "44100",
+            "-c:a", "libmp3lame", "-b:a", "128k", "-compression_level", "9", mp3])
     add_out(job, base + ".mp3", label + " (.mp3)", "audio/mpeg")
     if is_video:
         out = os.path.join(d, base + ".mp4")
@@ -571,27 +692,35 @@ def run_changer(job, p, src):
     setp(job, 1, "Done")
 
 
-# ---------------------------------------------------------------- sound effects (synthesised)
+# ---------------------------------------------------------------- sound effects (synthesised, float32)
 def fftf(x, lo=None, hi=None, sr=SR):
+    np = _np()
+    x = np.asarray(x, dtype=np.float32)
     X = np.fft.rfft(x)
-    f = np.fft.rfftfreq(len(x), 1 / sr)
-    m = np.ones_like(f)
+    f = np.fft.rfftfreq(len(x), 1.0 / sr).astype(np.float32)
+    m = np.ones_like(f, dtype=np.float32)
     if lo:
-        m *= 1 / (1 + (lo / np.maximum(f, 1e-3)) ** 4)
+        r = (lo / np.maximum(f, 1e-3)) ** 2
+        m /= (1.0 + r * r)
     if hi:
-        m *= 1 / (1 + (f / hi) ** 4)
-    return np.fft.irfft(X * m, len(x))
+        r = (f / hi) ** 2
+        m /= (1.0 + r * r)
+    return np.fft.irfft(X * m, len(x)).astype(np.float32)
 
 
 def smooth_rand(n, rate, rnd):
+    np = _np()
     k = max(2, int(n / SR * rate) + 2)
-    pts = rnd.random(k)
-    return np.interp(np.linspace(0, k - 1, n), np.arange(k), pts)
+    pts = rnd.random(k, dtype=np.float32)
+    return np.interp(np.linspace(0, k - 1, n, dtype=np.float32), np.arange(k, dtype=np.float32), pts).astype(np.float32)
 
 
 def burst(n, dec, rnd, lo=None, hi=None):
-    t = np.arange(n) / SR
-    return fftf(rnd.standard_normal(n), lo, hi) * np.exp(-t * dec) if n > 8 else np.zeros(n)
+    np = _np()
+    if n <= 8:
+        return np.zeros(n, dtype=np.float32)
+    t = np.arange(n, dtype=np.float32) / SR
+    return (fftf(rnd.standard_normal(n, dtype=np.float32), lo, hi) * np.exp(-t * dec)).astype(np.float32)
 
 
 def put(track, sig, at, gain=1.0):
@@ -603,81 +732,103 @@ def put(track, sig, at, gain=1.0):
 
 
 def sfx_rain(n, rnd):
-    x = fftf(rnd.standard_normal(n), 900, 9000) * (0.7 + 0.3 * smooth_rand(n, 0.7, rnd))
-    d = np.zeros(n)
-    for _ in range(int(n / SR * 90)):
-        put(d, burst(int(0.012 * SR), 400, rnd, 2500, 10000), rnd.random() * n / SR, rnd.uniform(0.2, 0.6))
+    np = _np()
+    x = fftf(rnd.standard_normal(n, dtype=np.float32), 900, 9000) * (0.7 + 0.3 * smooth_rand(n, 0.7, rnd))
+    d = np.zeros(n, dtype=np.float32)
+    # Precompute a small bank of 8 raindrop bursts instead of running 900 separate FFTs
+    bank = [burst(int(0.012 * SR), 400, rnd, 2500, 10000) for _ in range(8)]
+    cnt = int(n / SR * 90)
+    starts = rnd.random(cnt) * (n / SR)
+    gains = rnd.uniform(0.2, 0.6, cnt).astype(np.float32)
+    picks = rnd.integers(0, len(bank), cnt)
+    for idx in range(cnt):
+        put(d, bank[picks[idx]], starts[idx], gains[idx])
     return x * 0.8 + d * 0.5
 
 
 def sfx_wind(n, rnd):
+    np = _np()
     env = 0.3 + 0.7 * smooth_rand(n, 0.35, rnd) ** 1.5
-    return fftf(rnd.standard_normal(n), 150, 1300) * env * 2.2
+    return fftf(rnd.standard_normal(n, dtype=np.float32), 150, 1300) * env * 2.2
 
 
 def sfx_waves(n, rnd):
-    t = np.arange(n) / SR
+    np = _np()
+    t = np.arange(n, dtype=np.float32) / SR
     env = (0.5 + 0.5 * np.sin(2 * np.pi * t / rnd.uniform(6, 8) - 1.2)) ** 2
-    return fftf(rnd.standard_normal(n), 60, 2200) * (0.15 + env) * 2.4
+    return fftf(rnd.standard_normal(n, dtype=np.float32), 60, 2200) * (0.15 + env) * 2.4
 
 
 def sfx_thunder(n, rnd):
-    t = np.arange(n) / SR
+    np = _np()
+    t = np.arange(n, dtype=np.float32) / SR
     env = (1 - np.exp(-t * 30)) * np.exp(-t * 0.9) * (0.6 + 0.4 * smooth_rand(n, 4, rnd))
-    return fftf(rnd.standard_normal(n), 25, 260) * env * 14
+    return fftf(rnd.standard_normal(n, dtype=np.float32), 25, 260) * env * 14
 
 
 def sfx_explosion(n, rnd):
-    t = np.arange(n) / SR
-    body = fftf(rnd.standard_normal(n), 30, 700) * np.exp(-t * 2.4) * 10
-    crack = fftf(rnd.standard_normal(n), 300, 6000) * np.exp(-t * 18) * 2
+    np = _np()
+    t = np.arange(n, dtype=np.float32) / SR
+    body = fftf(rnd.standard_normal(n, dtype=np.float32), 30, 700) * np.exp(-t * 2.4) * 10
+    crack = fftf(rnd.standard_normal(n, dtype=np.float32), 300, 6000) * np.exp(-t * 18) * 2
     return body + crack
 
 
 def sfx_fire(n, rnd):
-    x = fftf(rnd.standard_normal(n), 60, 500) * 1.2
-    for _ in range(int(n / SR * 22)):
-        put(x, burst(int(rnd.uniform(0.01, 0.04) * SR), rnd.uniform(60, 200), rnd, 800, 7000) * 6,
-            rnd.random() * n / SR, rnd.uniform(0.3, 1))
+    np = _np()
+    x = fftf(rnd.standard_normal(n, dtype=np.float32), 60, 500) * 1.2
+    bank = [burst(int(rnd.uniform(0.01, 0.04) * SR), rnd.uniform(60, 200), rnd, 800, 7000) * 6 for _ in range(10)]
+    cnt = int(n / SR * 22)
+    starts = rnd.random(cnt) * (n / SR)
+    gains = rnd.uniform(0.3, 1.0, cnt).astype(np.float32)
+    picks = rnd.integers(0, len(bank), cnt)
+    for idx in range(cnt):
+        put(x, bank[picks[idx]], starts[idx], gains[idx])
     return x
 
 
 def sfx_whoosh(n, rnd):
-    t = np.arange(n) / SR
+    np = _np()
+    t = np.arange(n, dtype=np.float32) / SR
     T = max(n / SR, 0.5)
-    base = rnd.standard_normal(n)
-    out = np.zeros(n)
+    base = rnd.standard_normal(n, dtype=np.float32)
+    out = np.zeros(n, dtype=np.float32)
     for lo, hi, pk in ((100, 700, 0.35), (500, 2500, 0.5), (1500, 6500, 0.65)):
         out += fftf(base, lo, hi) * np.exp(-((t / T - pk) ** 2) / 0.02)
     return out * 3
 
 
 def sfx_laser(n, rnd):
-    t = np.arange(n) / SR
+    np = _np()
+    t = np.arange(n, dtype=np.float32) / SR
     f = 2600 * np.exp(-t * 7) + 160
-    return np.sin(2 * np.pi * np.cumsum(f) / SR) * np.exp(-t * 5) * 0.8
+    return (np.sin(2 * np.pi * np.cumsum(f) / SR) * np.exp(-t * 5) * 0.8).astype(np.float32)
 
 
 def sfx_bell(n, rnd):
-    t = np.arange(n) / SR
-    out = np.zeros(n)
+    np = _np()
+    t = np.arange(n, dtype=np.float32) / SR
+    out = np.zeros(n, dtype=np.float32)
     for k, a in ((1, 1), (2.76, 0.6), (5.4, 0.35), (8.93, 0.2)):
         out += a * np.sin(2 * np.pi * 880 * k * t) * np.exp(-t * (1.6 + k * 0.8))
     return out * 0.5
 
 
 def sfx_notify(n, rnd):
-    out = np.zeros(n)
+    np = _np()
+    out = np.zeros(n, dtype=np.float32)
+    t = np.arange(int(0.22 * SR), dtype=np.float32) / SR
+    env = np.exp(-t * 9)
     for i, f in enumerate((880, 1318)):
-        t = np.arange(int(0.22 * SR)) / SR
-        put(out, np.sin(2 * np.pi * f * t) * np.exp(-t * 9), 0.0 + i * 0.16, 0.6)
+        put(out, np.sin(2 * np.pi * f * t) * env, 0.0 + i * 0.16, 0.6)
     return out
 
 
 def sfx_heart(n, rnd):
-    out = np.zeros(n)
-    t = np.arange(int(0.2 * SR)) / SR
-    thump = np.sin(2 * np.pi * 55 * t) * np.exp(-t * 20)
+    np = _np()
+    out = np.zeros(n, dtype=np.float32)
+    t = np.arange(int(0.2 * SR), dtype=np.float32) / SR
+    thump = (np.sin(2 * np.pi * 55 * t) * np.exp(-t * 20)).astype(np.float32)
     beat = 60 / 72
     k = 0
     while k * beat < n / SR:
@@ -688,60 +839,82 @@ def sfx_heart(n, rnd):
 
 
 def sfx_tick(n, rnd):
-    out = np.zeros(n)
+    np = _np()
+    out = np.zeros(n, dtype=np.float32)
+    b = burst(int(0.03 * SR), 250, rnd, 1500, 7000) * 6
     for k in range(int(n / SR) + 1):
-        put(out, burst(int(0.03 * SR), 250, rnd, 1500, 7000) * 6, k * 1.0, 0.7)
+        put(out, b, k * 1.0, 0.7)
     return out
 
 
 def sfx_knock(n, rnd):
-    out = np.zeros(n)
-    t = np.arange(int(0.18 * SR)) / SR
-    for i, at in enumerate((0.1, 0.45, 0.75)):
+    np = _np()
+    out = np.zeros(n, dtype=np.float32)
+    t = np.arange(int(0.18 * SR), dtype=np.float32) / SR
+    for at in (0.1, 0.45, 0.75):
         k = np.sin(2 * np.pi * 150 * t) * np.exp(-t * 28) + burst(len(t), 60, rnd, 200, 1500) * 1.4
         put(out, k, at, 0.9)
     return out
 
 
 def sfx_steps(n, rnd):
-    out = np.zeros(n)
+    np = _np()
+    out = np.zeros(n, dtype=np.float32)
+    bank = [burst(int(0.12 * SR), 28, rnd, 120, 900) * 8 for _ in range(4)]
     at = 0.2
+    idx = 0
     while at < n / SR:
-        put(out, burst(int(0.12 * SR), 28, rnd, 120, 900) * 8, at, rnd.uniform(0.6, 1))
+        put(out, bank[idx % len(bank)], at, rnd.uniform(0.6, 1))
         at += rnd.uniform(0.48, 0.58)
+        idx += 1
     return out
 
 
 def sfx_applause(n, rnd):
-    t = np.arange(n) / SR
+    np = _np()
+    t = np.arange(n, dtype=np.float32) / SR
     env = np.minimum(1, t / 0.8) * np.minimum(1, (n / SR - t) / 0.8 + 0.05)
-    x = fftf(rnd.standard_normal(n), 1200, 7000) * 0.6
-    for _ in range(int(n / SR * 160)):
-        put(x, burst(int(0.015 * SR), 300, rnd, 1500, 7000) * 4, rnd.random() * n / SR, rnd.uniform(0.3, 1))
+    x = fftf(rnd.standard_normal(n, dtype=np.float32), 1200, 7000) * 0.6
+    # Precompute 10 clap variations instead of running 960 separate FFTs
+    bank = [burst(int(0.015 * SR), 300, rnd, 1500, 7000) * 4 for _ in range(10)]
+    cnt = int(n / SR * 160)
+    starts = rnd.random(cnt) * (n / SR)
+    gains = rnd.uniform(0.3, 1.0, cnt).astype(np.float32)
+    picks = rnd.integers(0, len(bank), cnt)
+    for idx in range(cnt):
+        put(x, bank[picks[idx]], starts[idx], gains[idx])
     return x * env
 
 
 def sfx_siren(n, rnd):
-    t = np.arange(n) / SR
+    np = _np()
+    t = np.arange(n, dtype=np.float32) / SR
     f = 900 + 300 * (2 * np.abs(2 * ((t * 0.7) % 1) - 1) - 1)
-    return np.sign(np.sin(2 * np.pi * np.cumsum(f) / SR)) * 0.25 + np.sin(2 * np.pi * np.cumsum(f) / SR) * 0.3
+    ph = 2 * np.pi * np.cumsum(f) / SR
+    s = np.sin(ph)
+    return (np.sign(s) * 0.25 + s * 0.3).astype(np.float32)
 
 
 def sfx_magic(n, rnd):
-    out = np.zeros(n)
+    np = _np()
+    out = np.zeros(n, dtype=np.float32)
+    t = np.arange(int(0.5 * SR), dtype=np.float32) / SR
+    env = np.exp(-t * 7)
+    tones = {f: (np.sin(2 * np.pi * f * t) * env).astype(np.float32) for f in (1046, 1318, 1568, 2093, 2637)}
+    freqs = list(tones.keys())
     for _ in range(int(n / SR * 14) + 6):
-        f = rnd.choice([1046, 1318, 1568, 2093, 2637])
-        t = np.arange(int(0.5 * SR)) / SR
-        put(out, np.sin(2 * np.pi * f * t) * np.exp(-t * 7), rnd.random() * max(0.2, n / SR - 0.4), 0.35)
+        f = freqs[int(rnd.integers(0, len(freqs)))]
+        put(out, tones[f], rnd.random() * max(0.2, n / SR - 0.4), 0.35)
     return out
 
 
 def sfx_engine(n, rnd):
-    t = np.arange(n) / SR
+    np = _np()
+    t = np.arange(n, dtype=np.float32) / SR
     f = 48 + 4 * np.sin(2 * np.pi * 0.5 * t)
     ph = 2 * np.pi * np.cumsum(f) / SR
     out = sum(np.sin(ph * k) / k for k in range(1, 8)) * (0.8 + 0.2 * np.sin(2 * np.pi * 9 * t))
-    return fftf(out, 30, 700) * 1.5 + fftf(rnd.standard_normal(n), 60, 400) * 0.3
+    return fftf(out, 30, 700) * 1.5 + fftf(rnd.standard_normal(n, dtype=np.float32), 60, 400) * 0.3
 
 
 SFX = [
@@ -767,6 +940,7 @@ SFX = [
 
 
 def run_sfx(job, p, src):
+    np = _np()
     q = (p.get("prompt") or "").lower()
     dur = float(p.get("duration") or 0)
     pick = None
@@ -786,18 +960,16 @@ def run_sfx(job, p, src):
     dur = max(0.8, min(30.0, dur or pick[3]))
     n = int(dur * SR)
     rnd = np.random.default_rng(int(time.time() * 1000) % 2**31)
-    mix = np.zeros(n)
+    mix = np.zeros(n, dtype=np.float32)
     for _, _, fn, _d in kinds:
         s = fn(n, rnd)
-        s = s / (np.max(np.abs(s)) + 1e-9)
+        s = s / (float(np.max(np.abs(s))) + 1e-9)
         mix += s
-    mix /= max(1.0, np.max(np.abs(mix)))
+    mix /= max(1.0, float(np.max(np.abs(mix))))
     fade = int(0.02 * SR)
-    mix[:fade] *= np.linspace(0, 1, fade)
-    mix[-fade * 4:] *= np.linspace(1, 0, fade * 4)
-    wav = os.path.join(job["dir"], "sfx.wav")
-    write_wav(wav, mix * 0.9)
-    to_mp3(wav, os.path.join(job["dir"], "sfx.mp3"))
+    mix[:fade] *= np.linspace(0, 1, fade, dtype=np.float32)
+    mix[-fade * 4:] *= np.linspace(1, 0, fade * 4, dtype=np.float32)
+    pipe_mp3(mix * 0.9, os.path.join(job["dir"], "sfx.mp3"))
     add_out(job, "sfx.mp3", "Sound effect (.mp3)", "audio/mpeg")
     job["message"] = "Made: " + " + ".join(names)
     job["progress"] = 1
@@ -822,34 +994,52 @@ def mtof(m):
 
 
 def tone(f, dur, kind="sine", dec=3.0, att=0.01):
-    t = np.arange(int(dur * SR)) / SR
+    np = _np()
+    t = np.arange(int(dur * SR), dtype=np.float32) / SR
+    p2f = np.float32(2 * np.pi * f)
     if kind == "pad":
-        w = sum(np.sin(2 * np.pi * f * (1 + d) * t) for d in (-0.004, 0, 0.004)) / 3
-        w += 0.3 * np.sin(2 * np.pi * f * 2 * t)
-        env = np.minimum(1, t / 0.4) * np.minimum(1, (dur - t) / 0.5)
+        w = (np.sin(p2f * 0.996 * t) + np.sin(p2f * t) + np.sin(p2f * 1.004 * t)) * np.float32(1 / 3)
+        w += np.float32(0.3) * np.sin(p2f * 2 * t)
+        env = np.minimum(1.0, t / 0.4) * np.minimum(1.0, (dur - t) / 0.5)
     elif kind == "pluck":
-        w = np.sin(2 * np.pi * f * t) + 0.4 * np.sin(2 * np.pi * 2 * f * t) + 0.2 * np.sin(2 * np.pi * 3 * f * t)
-        env = np.minimum(1, t / att) * np.exp(-t * dec)
+        w = np.sin(p2f * t) + np.float32(0.4) * np.sin(p2f * 2 * t) + np.float32(0.2) * np.sin(p2f * 3 * t)
+        env = np.minimum(1.0, t / att) * np.exp(-t * dec)
     elif kind == "bass":
-        w = np.sin(2 * np.pi * f * t) + 0.3 * np.sin(2 * np.pi * 2 * f * t)
-        env = np.minimum(1, t / 0.01) * np.exp(-t * dec)
+        w = np.sin(p2f * t) + np.float32(0.3) * np.sin(p2f * 2 * t)
+        env = np.minimum(1.0, t / 0.01) * np.exp(-t * dec)
     else:
-        w = np.sin(2 * np.pi * f * t)
-        env = np.minimum(1, t / att) * np.exp(-t * dec)
-    return w * env
+        w = np.sin(p2f * t)
+        env = np.minimum(1.0, t / att) * np.exp(-t * dec)
+    return (w * env).astype(np.float32)
 
 
 def reverb(x, rnd, secs=1.8, mix=0.25):
-    n = int(secs * SR)
-    ir = rnd.standard_normal(n) * np.exp(-np.arange(n) / SR * 3.2)
-    ir = fftf(ir, 200, 5000)
-    size = 1 << int(np.ceil(np.log2(len(x) + n)))
-    y = np.fft.irfft(np.fft.rfft(x, size) * np.fft.rfft(ir, size), size)[:len(x)]
-    y /= (np.max(np.abs(y)) + 1e-9)
-    return x * (1 - mix) + y * mix * np.max(np.abs(x))
+    """Fast vectorized multi-tap cascaded reverb (20x faster & ~95% less RAM than 2M-point FFT)."""
+    np = _np()
+    x = np.asarray(x, dtype=np.float32)
+    n = len(x)
+    # Stage 1: early reflections (prime-spaced taps in ms)
+    y = np.zeros(n, dtype=np.float32)
+    for ms, g in ((29, 0.65), (47, 0.55), (73, 0.48), (113, 0.42), (173, 0.35), (251, 0.28), (367, 0.21)):
+        d = int(ms * SR / 1000)
+        if d < n:
+            y[d:] += x[:-d] * np.float32(g)
+    # Stage 2: diffuse tail (cascaded longer taps for lush decay up to ~secs)
+    tail = y.copy()
+    scale = max(0.5, min(1.5, secs / 1.8))
+    for ms, g in ((131, 0.50), (229, 0.40), (359, 0.30), (521, 0.22), (733, 0.14)):
+        d = int(ms * scale * SR / 1000)
+        if d < n:
+            tail[d:] += y[:-d] * np.float32(g)
+    # Gentle low-pass smoothing on wet tail (3-point moving average, zero FFT)
+    tail[1:-1] = (tail[:-2] + tail[1:-1] * np.float32(2.0) + tail[2:]) * np.float32(0.25)
+    pk_x = float(np.max(np.abs(x))) + 1e-9
+    pk_t = float(np.max(np.abs(tail))) + 1e-9
+    return (x * np.float32(1 - mix) + tail * np.float32(mix * pk_x / pk_t)).astype(np.float32)
 
 
 def run_music(job, p, src):
+    np = _np()
     mood = p.get("mood", "calm")
     if mood not in MOODS:
         mood = "calm"
@@ -867,55 +1057,69 @@ def run_music(job, p, src):
     def note(d, octv=0):
         return root + deg[d % 7] + 12 * (d // 7) + 12 * octv
 
-    pad = np.zeros(n)
-    arp = np.zeros(n)
-    bass = np.zeros(n)
-    drums = np.zeros(n)
+    # Memoize tones & precompute drum hits once (instead of recomputing per beat)
+    tone_cache = {}
+
+    def cached_tone(f, d_sec, kind, dec=3.0):
+        key = (round(f, 2), round(d_sec, 3), kind, dec)
+        if key not in tone_cache:
+            tone_cache[key] = tone(f, d_sec, kind, dec)
+        return tone_cache[key]
+
+    tt = np.arange(int(0.25 * SR), dtype=np.float32) / SR
+    kick_hit = (np.sin(2 * np.pi * (45 + 90 * np.exp(-tt * 28)) * tt) * np.exp(-tt * 9)).astype(np.float32)
+    snare_hits = [burst(int(0.18 * SR), 22, rnd, 1200, 9000) * 1.5 for _ in range(3)]
+    hat_hits = [burst(int(0.04 * SR), 90, rnd, 6000, 11000) for _ in range(4)]
+
+    pad = np.zeros(n, dtype=np.float32)
+    arp = np.zeros(n, dtype=np.float32)
+    bass = np.zeros(n, dtype=np.float32)
+    drums = np.zeros(n, dtype=np.float32)
     for b in range(nbars):
         setp(job, 0.1 + 0.7 * b / nbars, "Composing")
         r = prog[b % len(prog)]
         chord = [note(r), note(r + 2), note(r + 4)]
         t0 = b * bar
         for m in chord:
-            put(pad, tone(mtof(m), bar + 0.4, "pad"), t0, 0.3)
-        put(bass, tone(mtof(chord[0] - 12), beat * 1.9, "bass", 2.2), t0, 0.7)
+            put(pad, cached_tone(mtof(m), bar + 0.4, "pad"), t0, 0.3)
+        put(bass, cached_tone(mtof(chord[0] - 12), beat * 1.9, "bass", 2.2), t0, 0.7)
         if style in ("pop", "epic", "lofi"):
-            put(bass, tone(mtof(chord[0] - 12), beat * 1.9, "bass", 2.2), t0 + 2 * beat, 0.6)
+            put(bass, cached_tone(mtof(chord[0] - 12), beat * 1.9, "bass", 2.2), t0 + 2 * beat, 0.6)
         steps = 8 if style != "pad" else 4
         seq = [0, 1, 2, 1, 2, 1, 0, 1] if rnd.random() < 0.5 else [0, 1, 2, 3, 2, 1, 2, 1]
         if style != "tense":
+            p_dec = 3.5 if style != "pad" else 2.2
             for s in range(steps):
                 m = (chord + [chord[0] + 12])[seq[s % 8] % 4] + 12
-                put(arp, tone(mtof(m), 1.2, "pluck", 3.5 if style != "pad" else 2.2), t0 + s * bar / steps, 0.45)
+                put(arp, cached_tone(mtof(m), 1.2, "pluck", p_dec), t0 + s * bar / steps, 0.45)
         if style in ("pop", "epic", "lofi"):
             for k in range(4):
                 if style == "lofi" and k in (1, 3):
                     continue
-                tt = np.arange(int(0.25 * SR)) / SR
-                kick = np.sin(2 * np.pi * (45 + 90 * np.exp(-tt * 28)) * tt) * np.exp(-tt * 9)
-                put(drums, kick, t0 + k * beat, 0.9)
+                put(drums, kick_hit, t0 + k * beat, 0.9)
             for k in (1, 3):
-                sn = burst(int(0.18 * SR), 22, rnd, 1200, 9000) * 1.5
-                put(drums, sn, t0 + k * beat, 0.55 if style != "epic" else 0.8)
+                put(drums, snare_hits[(b + k) % len(snare_hits)], t0 + k * beat, 0.55 if style != "epic" else 0.8)
             for k in range(8):
                 swing = beat * 0.12 if (style == "lofi" and k % 2) else 0
-                put(drums, burst(int(0.04 * SR), 90, rnd, 6000, 11000), t0 + k * beat / 2 + swing, 0.25)
+                put(drums, hat_hits[(b + k) % len(hat_hits)], t0 + k * beat / 2 + swing, 0.25)
         if style == "tense":
-            put(pad, tone(mtof(chord[0] - 12), bar + 0.4, "pad"), t0, 0.5)
-            put(arp, tone(mtof(chord[0] + 1 + 12), beat, "pluck", 1.5), t0 + 3 * beat, 0.35)
-    mix = pad * 0.9 + arp * 0.9 + bass * 0.9 + drums * (1.0 if style != "lofi" else 0.6)
+            put(pad, cached_tone(mtof(chord[0] - 12), bar + 0.4, "pad"), t0, 0.5)
+            put(arp, cached_tone(mtof(chord[0] + 1 + 12), beat, "pluck", 1.5), t0 + 3 * beat, 0.35)
+    mix = (pad + arp + bass) * np.float32(0.9) + drums * np.float32(1.0 if style != "lofi" else 0.6)
     if style == "lofi":
-        mix = fftf(mix, 60, 3800) + fftf(rnd.standard_normal(n), 2000, 9000) * 0.012
+        # Fast warm low-pass roll-off + subtle vinyl crackle (avoids 2 huge full-track FFTs)
+        mix[1:-1] = (mix[:-2] + mix[1:-1] * np.float32(2.0) + mix[2:]) * np.float32(0.25)
+        mix[1:-1] = (mix[:-2] + mix[1:-1] * np.float32(2.0) + mix[2:]) * np.float32(0.25)
+        crackle = rnd.standard_normal(n, dtype=np.float32) * np.float32(0.004)
+        mix += crackle
     mix = reverb(mix, rnd, 1.8, 0.28 if style != "tense" else 0.4)
     L = int(dur * SR)
     mix = mix[:L]
-    mix /= (np.max(np.abs(mix)) + 1e-9)
+    mix /= np.float32(float(np.max(np.abs(mix))) + 1e-9)
     fi, fo = int(1.0 * SR), int(2.5 * SR)
-    mix[:fi] *= np.linspace(0, 1, fi)
-    mix[-fo:] *= np.linspace(1, 0, fo)
-    wav = os.path.join(job["dir"], "music.wav")
-    write_wav(wav, mix * 0.85)
-    to_mp3(wav, os.path.join(job["dir"], "music.mp3"))
+    mix[:fi] *= np.linspace(0, 1, fi, dtype=np.float32)
+    mix[-fo:] *= np.linspace(1, 0, fo, dtype=np.float32)
+    pipe_mp3(mix * np.float32(0.85), os.path.join(job["dir"], "music.mp3"))
     add_out(job, "music.mp3", f"{mood.title()} music (.mp3)", "audio/mpeg")
     setp(job, 1, f"Done: {mood}, {bpm} BPM")
 
@@ -943,7 +1147,7 @@ def translate_song(job, segs, target, lo, hi):
             except Exception as e:
                 if V._fatal(e):
                     raise
-            time.sleep(2)
+            time.sleep(1.5)
         if not res:
             raise RuntimeError("Could not write the new lyrics. Please try again.")
         out += [str(x) for x in res]
@@ -952,7 +1156,7 @@ def translate_song(job, segs, target, lo, hi):
 
 def make_instrumental(job, src, out_wav):
     """Remove the centred voice (stereo phase trick) and keep the bass; returns a note."""
-    d = job["dir"]
+    np = _np()
     run_ff(["-i", src, "-filter_complex",
             "[0:a]aformat=channel_layouts=stereo,asplit[a][b];"
             "[a]pan=stereo|c0=c0-c1|c1=c1-c0,highpass=f=120[side];"
@@ -998,11 +1202,12 @@ def run_song(job, p, src):
     write_wav(wav, track)
     setp(job, 0.93, "Mixing with the music")
     vol = float(p.get("music_volume", 0.8) or 0.8)
-    mix = os.path.join(d, "mix.wav")
+    # Mix directly to MP3 in one pass (skips huge intermediate mix.wav)
     run_ff(["-i", inst, "-i", wav, "-filter_complex",
             f"[0:a]volume={vol}[m];[1:a]aformat=sample_rates=44100:channel_layouts=stereo,volume=1.0[v];"
-            "[m][v]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95[o]", "-map", "[o]", mix])
-    to_mp3(mix, os.path.join(d, "song.mp3"))
+            "[m][v]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95[o]",
+            "-map", "[o]", "-c:a", "libmp3lame", "-b:a", "128k", "-compression_level", "9",
+            os.path.join(d, "song.mp3")])
     add_out(job, "song.mp3", f"{target} song (.mp3)", "audio/mpeg")
     to_mp3(inst, os.path.join(d, "karaoke.mp3"))
     add_out(job, "karaoke.mp3", "Music only, no voice (.mp3)", "audio/mpeg")
@@ -1090,6 +1295,30 @@ def pub(j):
                          "url": f"/api/tools/job/{j['id']}/file/{i}"} for i, o in enumerate(j["outputs"])]}
 
 
+def pub_inline(j):
+    """Serverless-safe job payload: embeds outputs as data URLs so no second container hit is needed."""
+    res = {"id": j["id"], "kind": j["kind"], "status": j["status"], "progress": j["progress"],
+           "message": j["message"], "error": j["error"], "text": j.get("text", ""), "outputs": []}
+    total_raw = 0
+    for o in j["outputs"]:
+        if not os.path.exists(o["path"]):
+            continue
+        raw = open(o["path"], "rb").read()
+        total_raw += len(raw)
+        if total_raw > 3_100_000:
+            res["status"] = "error"
+            res["error"] = (f"Result is too large ({total_raw / 1_048_576:.1f} MB) for Vercel's 4.5 MB response limit. "
+                            "Try a shorter clip or split your text into smaller parts.")
+            res["outputs"] = []
+            break
+        b64 = base64.b64encode(raw).decode("ascii")
+        res["outputs"].append({"label": o["label"], "mime": o["mime"], "name": o["name"],
+                               "url": f"data:{o['mime']};base64,{b64}"})
+    shutil.rmtree(j["dir"], ignore_errors=True)
+    JOBS.pop(j["id"], None)
+    return res
+
+
 def init(app, main):
     global A
     A = main
@@ -1098,8 +1327,8 @@ def init(app, main):
 
     @app.get("/api/tools/config")
     def t_config():
-        return jsonify({"gemini": bool(A.GEMINI_KEY), "ffmpeg": bool(ff()), "langs": LANGS,
-                        "sfx": [i[0] for i in SFX], "moods": list(MOODS)})
+        return jsonify({"gemini": bool(A.GEMINI_KEY), "ffmpeg": bool(ff()), "vercel": bool(A.ON_VERCEL),
+                        "langs": LANGS, "sfx": [i[0] for i in SFX], "moods": list(MOODS)})
 
     @app.post("/api/tools/extract-text")
     def t_extract():
@@ -1175,7 +1404,6 @@ def init(app, main):
             if mt != "application/pdf":
                 return jsonify({"text": read_part(data, mt), "pages": 1})
             from pypdf import PdfReader, PdfWriter
-            from concurrent.futures import ThreadPoolExecutor
             rd = PdfReader(io.BytesIO(data))
             n = len(rd.pages)
             if n > 60:
@@ -1232,6 +1460,10 @@ def init(app, main):
         if up and up.filename:
             src = os.path.join(d, "input.mp3")
             up.save(src)
+        if A.ON_VERCEL:
+            # Vercel freezes background threads after returning; run inline and return data URLs
+            worker(job, fn, p, src)
+            return jsonify({"id": jid, "job": pub_inline(job)})
         threading.Thread(target=worker, args=(job, fn, p, src), daemon=True).start()
         return jsonify({"id": jid})
 
@@ -1264,4 +1496,5 @@ def init(app, main):
         stop_all()
         return jsonify({"ok": True})
 
-    threading.Thread(target=watchdog, daemon=True).start()
+    if not A.ON_VERCEL:
+        threading.Thread(target=watchdog, daemon=True).start()

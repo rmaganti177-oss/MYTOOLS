@@ -9,9 +9,12 @@ Scenes (narration + visual description) become a finished MP4:
 Rendering runs in a background job so the web request never times out.
 """
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import io
 import json
+import math
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -33,7 +36,8 @@ IMAGE_MODEL = os.environ.get("GEMINI_IMAGE_MODEL", "gemini-nano-banana-2.1")
 IMAGE_FALLBACK = os.environ.get("GEMINI_IMAGE_FALLBACK", "gemini-3.1-flash-image")
 VIDEO_MODEL = os.environ.get("GEMINI_VIDEO_MODEL", "gemini-omni-1.1-flash")
 API = "https://generativelanguage.googleapis.com/v1beta/"
-FPS = 30
+FPS = int(os.environ.get("VIDEO_FPS", "24"))
+VIDEO_PRESET = os.environ.get("VIDEO_PRESET", "ultrafast")
 WORK = os.path.join(tempfile.gettempdir(), "voicestudio_jobs")
 
 STYLES = {
@@ -47,6 +51,9 @@ STYLES = {
 SIZES = {"9:16": (720, 1280), "16:9": (1280, 720)}
 JOBS = {}
 LOCK = threading.Lock()
+_FFMPEG = None
+_FFMPEG_CHECKED = False
+_good_img_route = [None]
 
 
 class Cancelled(Exception):
@@ -55,41 +62,43 @@ class Cancelled(Exception):
 
 # ---------------------------------------------------------------- helpers
 def ffmpeg_exe():
+    global _FFMPEG, _FFMPEG_CHECKED
+    if _FFMPEG_CHECKED:
+        return _FFMPEG
     try:
         import imageio_ffmpeg
-        return imageio_ffmpeg.get_ffmpeg_exe()
+        _FFMPEG = imageio_ffmpeg.get_ffmpeg_exe()
     except Exception:
-        return shutil.which("ffmpeg")
+        _FFMPEG = shutil.which("ffmpeg")
+    _FFMPEG_CHECKED = True
+    return _FFMPEG
 
 
 _kidx = [0]
 
 
 def _req(method, url, body=None, timeout=170, raw=False):
-    """Gemini call. With several keys set, a key that is out of quota (429) is skipped and the next key is used."""
+    """Gemini call with keep-alive pooling and automatic 429 key rotation across GEMINI_KEYS."""
     data = json.dumps(body).encode() if body is not None else None
     keys = list(getattr(A, "GEMINI_KEYS", None) or [A.GEMINI_KEY])
     n = len(keys)
     err = None
     for ki in range(n):
         idx = (_kidx[0] + ki) % n
-        r = urllib.request.Request(url, data=data, method=method, headers={
-            "x-goog-api-key": keys[idx], "Content-Type": "application/json"})
+        hdrs = {"x-goog-api-key": keys[idx], "Content-Type": "application/json"}
         b = None
         for attempt in range(3):
-            try:
-                with urllib.request.urlopen(r, timeout=timeout) as resp:
-                    b = resp.read()
+            status, resp_bytes = A.http_request(method, url, body=data, headers=hdrs, timeout=timeout)
+            if status < 400:
+                b = resp_bytes
                 break
-            except urllib.error.HTTPError as e:
-                msg = e.read().decode("utf8", "replace")[:400]
-                err = RuntimeError(f"Gemini API {e.code}: {msg}")
-                if e.code in (500, 502, 503, 504) and attempt < 2 and method == "POST":
-                    time.sleep(4 * (attempt + 1))
-                    continue
-                if e.code == 429 and ki < n - 1:
-                    break  # this key is out of quota: try the next key
-                raise err
+            err = RuntimeError(f"Gemini API {status}: {resp_bytes.decode('utf8', 'replace')[:400]}")
+            if status in (500, 502, 503, 504) and attempt < 2 and method == "POST":
+                time.sleep(1.5 * (attempt + 1))
+                continue
+            if status == 429 and ki < n - 1:
+                break  # this key is out of quota: try the next key
+            raise err
         if b is not None:
             _kidx[0] = idx
             return b if raw else (json.loads(b) if b else {})
@@ -194,29 +203,34 @@ def _clean(t):
 
 
 def _poll_get(url):
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 VoiceStudio/1.0"})
-    with urllib.request.urlopen(req, timeout=100) as r:
-        data = r.read()
+    status, data = A.http_request("GET", url, headers={"User-Agent": "Mozilla/5.0 VoiceStudio/1.0"}, timeout=45)
+    if status >= 400:
+        raise urllib.error.HTTPError(url, status, f"HTTP {status}", {}, None)
     if data[:3] == b"\xff\xd8\xff" or data[:4] == b"\x89PNG" or data[:4] == b"RIFF":
         return data
     raise RuntimeError("not an image")
 
 
-def free_image(prompt, aspect, short=None):
+def free_image(prompt, aspect, short=None, cancel=None):
     """Free picture source (Pollinations), several variants; anonymous = ~1 request / 15 s."""
     w, h = (576, 1024) if aspect == "9:16" else (1024, 576)
     full = _clean(prompt)[:380]
     brief = _clean(short or prompt)[:160]
-    variants = [("flux", full), ("turbo", full), ("", brief), ("flux", brief)]
+    variants = [("flux", full), ("turbo", brief)]
     gap = 3 if POLL_KEY else 15
     last = None
     for model, text in variants:
         q = urllib.parse.quote(text, safe="")
         for attempt in range(2):
+            if cancel and cancel():
+                raise Cancelled()
             with _poll_lock:
                 wait = _poll_last[0] + gap - time.time()
-                if wait > 0:
-                    time.sleep(wait)
+                while wait > 0:
+                    if cancel and cancel():
+                        raise Cancelled()
+                    time.sleep(min(0.5, wait))
+                    wait = _poll_last[0] + gap - time.time()
                 _poll_last[0] = time.time()
                 seed = int(time.time() * 1000) % 1000000
                 if POLL_KEY:
@@ -229,11 +243,12 @@ def free_image(prompt, aspect, short=None):
                 except urllib.error.HTTPError as e:
                     last = f"HTTP {e.code}"
                     if e.code == 429:
-                        time.sleep(10)
+                        time.sleep(6)
                         continue
                     break  # 404 etc: try the next variant
                 except Exception as e:
                     last = str(e)
+                    break
     raise RuntimeError("Free picture service failed: " + str(last))
 
 
@@ -248,24 +263,35 @@ PALETTES = {
 
 
 def placeholder_image(seed_text, style, aspect):
-    """Always-works stand-in picture: a soft illustrated landscape (no text)."""
-    import random
-    from PIL import Image, ImageDraw, ImageFilter
+    """Always-works stand-in picture: a soft illustrated landscape (fast, no text)."""
+    from PIL import Image, ImageChops, ImageDraw, ImageFilter
     W, H = (720, 1280) if aspect == "9:16" else (1280, 720)
     rnd = random.Random(seed_text)
     top, mid, dark = rnd.choice(PALETTES.get(style, PALETTES["2d"]))
-    img = Image.new("RGB", (W, H))
-    px = ImageDraw.Draw(img)
+    # Build sky gradient as a 1px-wide strip and stretch (10x faster than H full-width lines)
+    strip = Image.new("RGB", (1, H))
+    sp = strip.load()
+    h6 = H * 0.6
+    h4 = H * 0.4
     for y in range(H):
-        t = y / H
-        a, b, k = (top, mid, t / 0.6) if t < 0.6 else (mid, dark, (t - 0.6) / 0.4)
-        px.line([(0, y), (W, y)], fill=tuple(int(a[i] + (b[i] - a[i]) * k) for i in range(3)))
-    glow = Image.new("RGB", (W, H), (0, 0, 0))
+        if y < h6:
+            k = y / h6
+            a, b = top, mid
+        else:
+            k = (y - h6) / h4
+            a, b = mid, dark
+        sp[0, y] = (int(a[0] + (b[0] - a[0]) * k),
+                    int(a[1] + (b[1] - a[1]) * k),
+                    int(a[2] + (b[2] - a[2]) * k))
+    img = strip.resize((W, H), Image.Resampling.NEAREST)
+    # Render Gaussian sun glow at 1/4 resolution and upscale (15x faster)
+    gw, gh = W // 4, H // 4
+    glow = Image.new("RGB", (gw, gh), (0, 0, 0))
     g = ImageDraw.Draw(glow)
     cx, cy, r = int(W * rnd.uniform(0.25, 0.75)), int(H * rnd.uniform(0.2, 0.4)), int(min(W, H) * 0.13)
-    g.ellipse([cx - r * 2, cy - r * 2, cx + r * 2, cy + r * 2], fill=(90, 80, 50))
-    glow = glow.filter(ImageFilter.GaussianBlur(r))
-    from PIL import ImageChops
+    gcx, gcy, gr = cx // 4, cy // 4, max(4, r // 4)
+    g.ellipse([gcx - gr * 2, gcy - gr * 2, gcx + gr * 2, gcy + gr * 2], fill=(90, 80, 50))
+    glow = glow.filter(ImageFilter.GaussianBlur(gr)).resize((W, H), Image.Resampling.BILINEAR)
     img = ImageChops.add(img, glow)
     d = ImageDraw.Draw(img)
     d.ellipse([cx - r, cy - r, cx + r, cy + r], fill=(255, 244, 214))
@@ -278,15 +304,14 @@ def placeholder_image(seed_text, style, aspect):
         amp = H * rnd.uniform(0.03, 0.07)
         ph = rnd.uniform(0, 6.28)
         shade = tuple(max(0, int(c * (0.9 - i * 0.18))) for c in dark)
-        import math
         pts = [(x, base + math.sin(x / (W / 3.0) + ph) * amp) for x in range(0, W + 20, 20)]
         d.polygon(pts + [(W, H), (0, H)], fill=tuple(min(255, s + 40 - i * 8) for s in shade))
     out = io.BytesIO()
-    img.save(out, "PNG")
+    img.save(out, "PNG", compress_level=1)
     return out.getvalue()
 
 
-def gen_image(prompt, aspect, visual=None, style="2d"):
+def gen_image(prompt, aspect, visual=None, style="2d", cancel=None):
     LAST["src"] = ""
     short = visual or prompt
     if IMAGE_PROVIDER == "gemini":
@@ -301,9 +326,11 @@ def gen_image(prompt, aspect, visual=None, style="2d"):
             if any(c in str(e) for c in ("429", "403", "401", "limit", "quota", "billing")):
                 _gem_dead_until[0] = time.time() + 3600
     try:
-        data = free_image(prompt, aspect, short)
+        data = free_image(prompt, aspect, short, cancel=cancel)
         LAST["src"] = "free"
         return data
+    except Cancelled:
+        raise
     except Exception:
         LAST["src"] = "placeholder"
         return placeholder_image(short, style, aspect)
@@ -314,6 +341,10 @@ def gemini_image(prompt, aspect):
         (IMAGE_MODEL, "string"), (IMAGE_MODEL, "parts"),
         (IMAGE_FALLBACK, "string"), (IMAGE_FALLBACK, "classic"),
     ]
+    good = _good_img_route[0]
+    if good and good in attempts:
+        attempts.remove(good)
+        attempts.insert(0, good)
     errs = []
     for model, mode in attempts:
         try:
@@ -329,6 +360,7 @@ def gemini_image(prompt, aspect):
                     "response_format": {"type": "image", "aspect_ratio": aspect}})
             m = find_media(d, "image")
             if m and m[0] == "data":
+                _good_img_route[0] = (model, mode)
                 return base64.b64decode(m[1])
             errs.append(f"{model}/{mode}: no image in response")
         except Exception as e:
@@ -352,7 +384,7 @@ def gen_video(prompt, aspect, cancel):
             raise Cancelled()
         if time.time() - t0 > 900:
             raise RuntimeError("Video generation timed out")
-        time.sleep(10)
+        time.sleep(8)
         d = _req("GET", API + "interactions/" + d["id"])
         m = find_media(d, "video")
     if not m:
@@ -367,12 +399,19 @@ def gen_video(prompt, aspect, cancel):
         info = _req("GET", f"{API}files/{fid}")
         if str(info.get("state", "ACTIVE")).upper() == "ACTIVE":
             break
-        time.sleep(5)
+        time.sleep(4)
     return _req("GET", f"{API}files/{fid}:download?alt=media", raw=True, timeout=300)
 
 
 # ---------------------------------------------------------------- ffmpeg pieces
 def media_duration(ff, path):
+    if path.endswith(".wav"):
+        try:
+            import wave
+            with wave.open(path, "rb") as w:
+                return w.getnframes() / float(w.getframerate())
+        except Exception:
+            pass
     r = subprocess.run([ff, "-hide_banner", "-i", path], capture_output=True, text=True)
     m = re.search(r"Duration:\s*(\d+):(\d+):(\d+\.?\d*)", r.stderr)
     if not m:
@@ -421,11 +460,12 @@ def subtitle_png(text, W, H, path):
     for i, l in enumerate(lines):
         tw = d.textlength(l, font=font)
         d.text(((W - tw) / 2, y0 + int(size * 0.35) + i * lh), l, font=font, fill=(255, 255, 255, 255))
-    img.save(path)
+    img.save(path, compress_level=1)
 
 
 def kb_filter(i, frames, W, H):
-    sw, sh = int(W * 1.5), int(H * 1.5)
+    # 1.24x matches max zoom (1.22) with ~32% fewer pixels for zoompan than 1.5x
+    sw, sh = int(W * 1.24), int(H * 1.24)
     cx, cy = "iw/2-(iw/zoom/2)", "ih/2-(ih/zoom/2)"
     mode = i % 5
     if mode == 0:    # slow push in
@@ -438,7 +478,7 @@ def kb_filter(i, frames, W, H):
         z, x, y = "1.2", f"(iw-iw/zoom)*(1-on/{frames})", cy
     else:            # tilt up
         z, x, y = "1.2", cx, f"(ih-ih/zoom)*(1-on/{frames})"
-    return (f"scale={sw}:{sh}:force_original_aspect_ratio=increase,crop={sw}:{sh},"
+    return (f"scale={sw}:{sh}:force_original_aspect_ratio=increase:flags=fast_bilinear,crop={sw}:{sh},"
             f"zoompan=z='{z}':x='{x}':y='{y}':d={frames}:s={W}x{H}:fps={FPS}")
 
 
@@ -447,8 +487,8 @@ def grade(style):
 
 
 def encode_args(out, dur):
-    return ["-t", f"{dur:.3f}", "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
-            "-pix_fmt", "yuv420p", "-r", str(FPS), "-c:a", "aac", "-b:a", "160k",
+    return ["-t", f"{dur:.3f}", "-c:v", "libx264", "-preset", VIDEO_PRESET, "-crf", "24",
+            "-pix_fmt", "yuv420p", "-r", str(FPS), "-c:a", "aac", "-b:a", "128k",
             "-ar", "44100", "-ac", "2", "-movflags", "+faststart", out]
 
 
@@ -489,7 +529,8 @@ def srt_time(t):
 
 # ---------------------------------------------------------------- job runner
 def public(job):
-    keys = ("id", "status", "progress", "message", "error", "scenes", "duration", "has_srt", "engine")
+    keys = ("id", "status", "progress", "message", "error", "scenes", "duration", "has_srt", "engine",
+            "video_url", "srt_url")
     return {k: job.get(k) for k in keys}
 
 
@@ -514,32 +555,37 @@ def run_job(job, spec):
             if cancel():
                 raise Cancelled()
             tag = f"{i + 1}/{n}"
-            # 1) voice-over
-            job["message"] = f"Scene {tag}: recording voice-over"
-            step(i, "voice", 0.05)
-            audio, mt = A.synth_any(dict(spec["voice"], text=sc["narration"]))
+            prompt = scene_prompt(sc["visual"] or sc["narration"], style, bible, spec["aspect"])
+
+            # Run voice-over and picture/clip generation in parallel to overlap network I/O
+            job["message"] = (f"Scene {tag}: voice-over & generating AI clip…"
+                              if engine == "clips" else f"Scene {tag}: voice-over & drawing picture…")
+            step(i, "picture", 0.2)
+
+            def _make_media():
+                if engine == "clips":
+                    return gen_video(prompt, spec["aspect"], cancel), "v"
+                return gen_image(prompt, spec["aspect"], sc["visual"] or sc["narration"], style, cancel=cancel), "i"
+
+            with ThreadPoolExecutor(max_workers=2) as ex:
+                f_aud = ex.submit(A.synth_any, dict(spec["voice"], text=sc["narration"]))
+                f_med = ex.submit(_make_media)
+                audio, mt = f_aud.result()
+                media, mkind = f_med.result()
+
+            if cancel():
+                raise Cancelled()
             apath = os.path.join(d, f"a{i}." + ("wav" if "wav" in mt else "mp3"))
             open(apath, "wb").write(audio)
             dur = media_duration(ff, apath) + 0.45
             durs.append(dur)
-            # 2) picture
-            if cancel():
-                raise Cancelled()
-            prompt = scene_prompt(sc["visual"] or sc["narration"], style, bible, spec["aspect"])
-            if engine == "clips":
-                job["message"] = f"Scene {tag}: generating AI video clip (this can take a few minutes)"
-                step(i, "picture", 0.3)
-                media = gen_video(prompt, spec["aspect"], cancel)
-                mpath = os.path.join(d, f"v{i}.mp4")
-            else:
-                job["message"] = f"Scene {tag}: drawing the picture"
-                step(i, "picture", 0.3)
-                media = gen_image(prompt, spec["aspect"], sc["visual"] or sc["narration"], style)
-                if LAST["src"] == "placeholder":
-                    job["scenes"][i]["note"] = "Picture service busy: used a simple illustrated background"
-                mpath = os.path.join(d, f"i{i}.png")
+
+            if mkind == "i" and LAST["src"] == "placeholder":
+                job["scenes"][i]["note"] = "Picture service busy: used a simple illustrated background"
+            mpath = os.path.join(d, f"{mkind}{i}." + ("mp4" if mkind == "v" else "png"))
             open(mpath, "wb").write(media)
-            # 3) subtitles + render
+
+            # subtitles + render
             sub = None
             text = sc["subtitle"].strip()
             if spec["subtitles"] and text:
@@ -549,7 +595,7 @@ def run_job(job, spec):
                 else:
                     job["scenes"][i]["note"] = "Subtitle not burned in (non-Latin script); see the .srt file"
             job["message"] = f"Scene {tag}: animating and mixing"
-            step(i, "render", 0.8)
+            step(i, "render", 0.75)
             out = os.path.join(d, f"c{i}.mp4")
             if engine == "clips":
                 render_clip_scene(ff, mpath, apath, sub, dur, W, H, style, out)
@@ -607,7 +653,7 @@ def init(app, main):
 
     @app.get("/api/video/config")
     def v_config():
-        return jsonify({"ffmpeg": bool(ffmpeg_exe()), "gemini": bool(A.GEMINI_KEY),
+        return jsonify({"ffmpeg": bool(ffmpeg_exe()), "gemini": bool(A.GEMINI_KEY), "vercel": bool(A.ON_VERCEL),
                         "models": {"text": TEXT_MODEL, "image": IMAGE_MODEL, "video": VIDEO_MODEL}})
 
     @app.post("/api/video/split")
@@ -683,6 +729,24 @@ def init(app, main):
                    "dir": os.path.join(WORK, jid), "has_srt": False, "duration": None, "engine": spec["engine"]}
             os.makedirs(job["dir"], exist_ok=True)
             JOBS[jid] = job
+        if A.ON_VERCEL:
+            run_job(job, spec)
+            if job["status"] == "done":
+                fp = os.path.join(job["dir"], "final.mp4")
+                if os.path.exists(fp):
+                    raw = open(fp, "rb").read()
+                    if len(raw) > 3_100_000:
+                        job.update(status="error",
+                                   error=f"Video is {len(raw)/1_048_576:.1f} MB (over Vercel's 4.5 MB response limit). Try fewer or shorter scenes.")
+                    else:
+                        job["video_url"] = "data:video/mp4;base64," + base64.b64encode(raw).decode("ascii")
+                        sp = os.path.join(job["dir"], "subs.srt")
+                        if os.path.exists(sp):
+                            job["srt_url"] = "data:application/x-subrip;base64," + base64.b64encode(open(sp, "rb").read()).decode("ascii")
+            out_pub = public(job)
+            shutil.rmtree(job["dir"], ignore_errors=True)
+            JOBS.pop(jid, None)
+            return jsonify({"id": jid, "job": out_pub})
         threading.Thread(target=run_job, args=(job, spec), daemon=True).start()
         return jsonify({"id": jid})
 

@@ -274,7 +274,8 @@ const sample=v=>v.locale==='multi'?(SAMPLES[$('#lang').value||'te']||SAMPLES.te)
 const esc=s=>s.replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 function toast(m,err){const t=$('#toast');t.textContent=m;t.className=err?'err':'';t.style.display='block';clearTimeout(toast.t);toast.t=setTimeout(()=>t.style.display='none',err?6000:2200)}
 /* nav */
-function show(v){const vv=v.startsWith('tool:')?'tool':v;if(v.startsWith('tool:'))openTool(v.slice(5));if(v==='video')setTimeout(()=>{try{vVoiceShow()}catch(e){}},0);$$('.view').forEach(e=>e.classList.toggle('on',e.id==='v-'+vv));$$('.nav').forEach(e=>e.classList.toggle('on',e.dataset.v===v));if(v==='hist')renderHist()}
+let libDirty=true;
+function show(v){const vv=v.startsWith('tool:')?'tool':v;if(v.startsWith('tool:'))openTool(v.slice(5));if(v==='video')setTimeout(()=>{try{vVoiceShow()}catch(e){}},0);$$('.view').forEach(e=>e.classList.toggle('on',e.id==='v-'+vv));$$('.nav').forEach(e=>e.classList.toggle('on',e.dataset.v===v));if(v==='lib'&&libDirty){libDirty=false;renderList()}if(v==='hist')renderHist()}
 $$('.nav').forEach(b=>b.onclick=()=>show(b.dataset.v));$('#cur').onclick=()=>show('lib');
 /* history db */
 const DB=new Promise((res,rej)=>{try{const r=indexedDB.open('voicestudio',1);r.onupgradeneeded=()=>r.result.createObjectStore('h',{keyPath:'id'});r.onsuccess=()=>res(r.result);r.onerror=()=>rej(r.error)}catch(e){rej(e)}});
@@ -353,10 +354,13 @@ async function pgOne(it){
   if(it.state==='removed')return;
   it.state='running';
   const {f,ctx,d,slot}=it,ta=ctx.ta,t0=Date.now();d.classList.add('busy');
+  const shrunk=await pgShrink(f);
+  if(it.removed)return;
+  if(tCfg?.vercel&&shrunk.size>4.2*1024*1024){pgBad++;it.failed=true;ta._res[slot]=null;d.classList.remove('busy');d.classList.add('bad');const ps=d.querySelector('.ps');ps.textContent='✗';toast('On Vercel, each page/PDF must be under 4.2 MB',1);pgDone++;it.state='done';return}
   let ok=false,msg='';
   for(let a=0;a<4&&!ok;a++){
-    if(a){d.querySelector('.ps').textContent='↻';await new Promise(r=>setTimeout(r,[0,5000,15000,30000][a]));if(it.removed)return}
-    try{const fd=new FormData();fd.append('file',await pgShrink(f));const r=await fetch('/api/tools/extract-text',{method:'POST',body:fd,signal:it.ac.signal});const j=await r.json();
+    if(a){d.querySelector('.ps').textContent='↻';await new Promise(r=>setTimeout(r,[0,3000,10000,20000][a]));if(it.removed)return}
+    try{const fd=new FormData();fd.append('file',shrunk);const r=await fetch('/api/tools/extract-text',{method:'POST',body:fd,signal:it.ac.signal});const j=await r.json();
       if(!r.ok)throw new Error(j.error||'Could not read the page');ta._res[slot]=j.text;ok=true}
     catch(e){if(it.removed)return;msg=e.message}
   }
@@ -374,12 +378,12 @@ async function pgLoop(){
     const pct=pgTotal?Math.round(pgDone/pgTotal*100):0;
     const avg=pgDurs.length?pgDurs.reduce((a,b)=>a+b,0)/pgDurs.length:0;
     const left=pgTotal-pgDone;
-    const eta=avg?`about ${fmtT(left*avg/4)} left`:'calculating time…';
+    const eta=avg?`about ${fmtT(left*avg/3)} left`:'calculating time…';
     ctxs.forEach(c=>{pgProg(c,`Reading page ${Math.min(pgDone+1,pgTotal)} of ${pgTotal} · ${pct}% · ${eta}`,pct);c.btn.disabled=true;c.btn.dataset.old=c.btn.dataset.old||c.btn.textContent;c.btn.innerHTML=`<span class="spin"></span>${pct}%`});
   };
   const iv=setInterval(tick,1000);
   const worker=async()=>{while(pgQ.length){const it=pgQ.shift();ctxs.add(it.ctx);tick();await pgOne(it);tick()}};
-  await Promise.all([worker(),worker(),worker(),worker()]);
+  await Promise.all([worker(),worker(),worker()]);
   clearInterval(iv);
   ctxs.forEach(c=>{pgProg(c,`Done: ${pgTotal} page${pgTotal>1?'s':''} in ${fmtT((Date.now()-pgT0)/1000)}`,100);c.btn.disabled=false;c.btn.textContent=c.btn.dataset.old||'Upload pages';delete c.btn.dataset.old});
   pgRun=false;
@@ -405,31 +409,48 @@ document.addEventListener('paste',e=>{const c=pageCtx();if(!c)return;const fs=[.
 /* downloads */
 const safeName=n=>String(n||'audio').replace(/[\\/:*?"<>|]+/g,'_').trim().slice(0,80)||'audio';
 async function saveUrl(url,name){
-  try{const r=await fetch(url);if(!r.ok)throw new Error('Download failed ('+r.status+')');const b=await r.blob();
+  try{
+    if(url.startsWith('data:')){const a=document.createElement('a');a.href=url;a.download=safeName(name);document.body.appendChild(a);a.click();a.remove();return}
+    const r=await fetch(url);if(!r.ok)throw new Error('Download failed ('+r.status+')');const b=await r.blob();
     const a=document.createElement('a');a.href=URL.createObjectURL(b);a.download=safeName(name);document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(a.href),20000)}
   catch(e){toast(e.message,1)}
 }
 /* player */
 let playing=null;
-function player(url,title,sub,extra='',ext='mp3'){
+function player(url,title,sub,extra='',ext='mp3',lazy=false){
   const d=document.createElement('div');d.className='res';
   d.innerHTML=`<button class="pp">▶</button><div class="meta"><div class="t"><b>${esc(title)}</b></div><div class="mut t" style="font-size:13px">${esc(sub)}</div><div class="bar"><div></div></div></div><a class="btn ghost sm" style="text-decoration:none" download="${esc(safeName(title))}.${ext}" href="${url}">Download</a>${extra}`;
-  const a=new Audio(url),b=d.querySelector('.pp'),f=d.querySelector('.bar>div');
-  b.onclick=()=>{if(a.paused){if(playing&&playing!==a)playing.pause();playing=a;a.play()}else a.pause()};
-  a.onplay=()=>b.textContent='❚❚';a.onpause=a.onended=()=>b.textContent='▶';
-  a.ontimeupdate=()=>f.style.width=(a.currentTime/(a.duration||1)*100)+'%';
-  d.querySelector('.bar').onclick=e=>{const r=e.currentTarget.getBoundingClientRect();a.currentTime=(e.clientX-r.left)/r.width*(a.duration||0)};
-  d._audio=a;return d;
+  const b=d.querySelector('.pp'),f=d.querySelector('.bar>div');
+  let a=null;
+  const ensureAudio=()=>{
+    if(a)return a;
+    a=new Audio(url);
+    a.onplay=()=>b.textContent='❚❚';a.onpause=a.onended=()=>b.textContent='▶';
+    a.ontimeupdate=()=>f.style.width=(a.currentTime/(a.duration||1)*100)+'%';
+    d._audio=a;return a;
+  };
+  if(!lazy)ensureAudio();
+  b.onclick=()=>{const au=ensureAudio();if(au.paused){if(playing&&playing!==au)playing.pause();playing=au;au.play()}else au.pause()};
+  d.querySelector('.bar').onclick=e=>{const au=ensureAudio();const r=e.currentTarget.getBoundingClientRect();au.currentTime=(e.clientX-r.left)/r.width*(au.duration||0)};
+  return d;
 }
 /* voice */
+function prepVoices(list){
+  return list.map(v=>{
+    const ln=lname(v.locale),rn=rname(v.locale);
+    v._ln=ln;v._rn=rn;v._lc=lc(v.locale);v._grad=grad(v.id);v._pn=pn(v);
+    v._q=`${v.name} ${v.gender} ${v.locale} ${ln} ${(v.tags||[]).join(' ')}`.toLowerCase();
+    return v;
+  });
+}
 function setCur(v){cur=v;
-  $('#cur').innerHTML=`<div class="av" style="background:${grad(v.id)}"></div><div style="flex:1;min-width:0"><div class="nm">${esc(v.name)}</div><div class="mut" style="font-size:13px">${lname(v.locale)} · ${v.gender||''} · ${pn(v)}</div></div><span class="mut">⌄</span>`;
+  $('#cur').innerHTML=`<div class="av" style="background:${v._grad||grad(v.id)}"></div><div style="flex:1;min-width:0"><div class="nm">${esc(v.name)}</div><div class="mut" style="font-size:13px">${v._ln||lname(v.locale)} · ${v.gender||''} · ${v._pn||pn(v)}</div></div><span class="mut">⌄</span>`;
   $('#edgeSet').style.display=v.provider==='edge'?'':'none';$('#elSet').style.display=v.provider==='eleven'?'':'none';$('#gemSet').style.display=v.provider==='gemini'?'':'none';
   try{localStorage.setItem('voice',v.provider+':'+v.id)}catch(e){}
 }
 async function synth(v,text,isPreview){
   const style=isPreview?'':($('#styleCustom').value.trim()||$('#stylePreset').value);
-  const body={provider:v.provider,voice:v.id,text,style,rate:+$('#rate').value,pitch:+$('#pitch').value,volume:+$('#vol').value,model:$('#model').value,stability:+$('#stab').value,similarity:+$('#sim').value};
+  const body={provider:v.provider,voice:v.id,text,style,preview:!!isPreview,rate:+$('#rate').value,pitch:+$('#pitch').value,volume:+$('#vol').value,model:$('#model').value,stability:+$('#stab').value,similarity:+$('#sim').value};
   const r=await fetch('/api/tts',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
   if(!r.ok){let m='Generation failed';try{m=(await r.json()).error}catch(e){}throw new Error(m)}
   return await r.blob();
@@ -440,29 +461,54 @@ function renderTabs(){
   $('#srcTabs').innerHTML=t.map(([k,n])=>`<button class="chip ${src===k?'on':''}" data-k="${k}">${n}</button>`).join('');
   $$('#srcTabs .chip').forEach(b=>b.onclick=()=>{src=b.dataset.k;renderTabs();renderList()});
 }
+let vFiltered=[],vShown=0;
+function makeVoiceRow(v){
+  const d=document.createElement('div');d.className='vrow';
+  d.innerHTML=`<div class="av" style="background:${v._grad||grad(v.id)}"></div><div class="info"><div class="nm">${esc(v.name)}</div><div class="mut" style="font-size:13px">${v._ln||lname(v.locale)}${v._rn?' · '+v._rn:''} · ${v.gender||'—'}</div><div>${(v.tags||[]).map(t=>`<span class="pill">${esc(t)}</span>`).join('')}<span class="pill">${v._pn||pn(v)}</span></div></div><button class="btn ghost sm pv">▶ Preview</button><button class="btn sm use">Use voice</button>`;
+  d.querySelector('.use').onclick=()=>{setCur(v);show('tts');toast('Voice set to '+v.name)};
+  d.querySelector('.pv').onclick=async e=>{const b=e.currentTarget;b.disabled=true;b.textContent='…';try{if(v.preview){const a=new Audio(v.preview);if(playing)playing.pause();playing=a;a.play();b.disabled=false;b.textContent='▶ Preview';return}const k=v.provider+v.id+(v.locale==='multi'?($('#lang').value||'te'):'');if(!previewCache[k])previewCache[k]=await synth(v,sample(v),true);const a=new Audio(URL.createObjectURL(previewCache[k]));if(playing)playing.pause();playing=a;a.play()}catch(x){toast(x.message,1)}b.disabled=false;b.textContent='▶ Preview'};
+  return d;
+}
+function appendVoices(n=50){
+  const box=$('#vlist');
+  const oldMore=box.querySelector('.vmore');if(oldMore)oldMore.remove();
+  const frag=document.createDocumentFragment();
+  const end=Math.min(vFiltered.length,vShown+n);
+  for(let i=vShown;i<end;i++)frag.appendChild(makeVoiceRow(vFiltered[i]));
+  vShown=end;
+  if(vShown<vFiltered.length){
+    const m=document.createElement('div');m.className='vmore';m.style.cssText='text-align:center;padding:16px 0';
+    m.innerHTML=`<button class="btn ghost sm">Show more (${vFiltered.length-vShown} remaining)</button>`;
+    m.querySelector('button').onclick=()=>appendVoices(60);
+    frag.appendChild(m);
+  }
+  box.appendChild(frag);
+}
 function renderList(){
+  if(!$('#v-lib').classList.contains('on')){libDirty=true;return}
+  libDirty=false;
   const q=$('#q').value.toLowerCase(),L=$('#lang').value,G=$('#gen2').value;
-  const list=voices.filter(v=>(src==='all'||v.provider===src)&&(!L||lc(v.locale)===L||v.locale==='multi')&&(!G||v.gender===G)&&`${v.name} ${v.gender} ${v.locale} ${lname(v.locale)} ${(v.tags||[]).join(' ')}`.toLowerCase().includes(q)).sort((a,b)=>(b.featured?1:0)-(a.featured?1:0));
-  $('#vcount').textContent=list.length+' voices';
-  const box=$('#vlist');box.innerHTML=list.length?'':'<div class="empty">No voices match.</div>';
-  list.forEach(v=>{
-    const d=document.createElement('div');d.className='vrow';
-    d.innerHTML=`<div class="av" style="background:${grad(v.id)}"></div><div class="info"><div class="nm">${esc(v.name)}</div><div class="mut" style="font-size:13px">${lname(v.locale)}${rname(v.locale)?' · '+rname(v.locale):''} · ${v.gender||'—'}</div><div>${(v.tags||[]).map(t=>`<span class="pill">${esc(t)}</span>`).join('')}<span class="pill">${pn(v)}</span></div></div><button class="btn ghost sm pv">▶ Preview</button><button class="btn sm use">Use voice</button>`;
-    d.querySelector('.use').onclick=()=>{setCur(v);show('tts');toast('Voice set to '+v.name)};
-    d.querySelector('.pv').onclick=async e=>{const b=e.currentTarget;b.disabled=true;b.textContent='…';try{if(v.preview){const a=new Audio(v.preview);if(playing)playing.pause();playing=a;a.play();b.disabled=false;b.textContent='▶ Preview';return}const k=v.provider+v.id+(v.locale==='multi'?($('#lang').value||'te'):'');if(!previewCache[k])previewCache[k]=await synth(v,sample(v),true);const a=new Audio(URL.createObjectURL(previewCache[k]));if(playing)playing.pause();playing=a;a.play()}catch(x){toast(x.message,1)}b.disabled=false;b.textContent='▶ Preview'};
-    box.appendChild(d);
-  });
+  vFiltered=voices.filter(v=>(src==='all'||v.provider===src)&&(!L||v._lc===L||v.locale==='multi')&&(!G||v.gender===G)&&(!q||(v._q||'').includes(q))).sort((a,b)=>(b.featured?1:0)-(a.featured?1:0));
+  $('#vcount').textContent=vFiltered.length+' voices';
+  const box=$('#vlist');box.innerHTML=vFiltered.length?'':'<div class="empty">No voices match.</div>';
+  vShown=0;
+  if(vFiltered.length)appendVoices(50);
 }
 /* history */
+let histUrls=[];
 async function renderHist(){
+  histUrls.forEach(u=>{try{URL.revokeObjectURL(u)}catch(e){}});histUrls=[];
   const items=((await dbx('readonly',s=>s.getAll()))||[]).sort((a,b)=>b.ts-a.ts);
   const box=$('#hlist');box.innerHTML=items.length?'':'<div class="empty">Nothing generated yet.</div>';
+  const frag=document.createDocumentFragment();
   items.forEach(it=>{
+    const u=URL.createObjectURL(it.blob);histUrls.push(u);
     const del=`<button class="btn ghost sm del">Delete</button>`;
-    const el=player(URL.createObjectURL(it.blob),it.voice,`${new Date(it.ts).toLocaleString()} · ${it.text.slice(0,80)}`,del,it.blob.type.includes('wav')?'wav':'mp3');
+    const el=player(u,it.voice,`${new Date(it.ts).toLocaleString()} · ${it.text.slice(0,80)}`,del,it.blob.type.includes('wav')?'wav':'mp3',true);
     el.querySelector('.del').onclick=async()=>{await dbx('readwrite',s=>s.delete(it.id));el.remove()};
-    box.appendChild(el);
+    frag.appendChild(el);
   });
+  box.appendChild(frag);
 }
 /* generate */
 async function generate(){
@@ -485,7 +531,9 @@ const fmt={rate:v=>v==0?'Normal':(v>0?'+':'')+v+'%',pitch:v=>v+' Hz',vol:v=>v+'%
 const out={rate:'#rv',pitch:'#pv',vol:'#vv',stab:'#sv',sim:'#siv'};
 Object.keys(out).forEach(k=>$('#'+k).oninput=()=>$(out[k]).textContent=fmt[k]($('#'+k).value));
 $('#reset').onclick=()=>{[['rate',0],['pitch',0],['vol',0],['stab',.5],['sim',.75]].forEach(([k,v])=>{$('#'+k).value=v;$('#'+k).oninput()})};
-['q','lang','gen2'].forEach(i=>$('#'+i).addEventListener('input',renderList));
+let qTimer=null;
+$('#q').addEventListener('input',()=>{clearTimeout(qTimer);qTimer=setTimeout(renderList,120)});
+['lang','gen2'].forEach(i=>$('#'+i).addEventListener('input',renderList));
 /* my voice */
 const AC=window.AudioContext||window.webkitAudioContext;
 let refWav=null,conWav=null;
@@ -554,7 +602,9 @@ function renderMine(){
     d.querySelector('.del').onclick=async()=>{if(!confirm('Delete this voice from your Google project?'))return;const r=await fetch((v.provider==='eleven'?'/api/eleven/voice/':'/api/replicate/')+v.id,{method:'DELETE'});if(r.ok){toast('Deleted');await reloadVoices()}else toast('Delete failed',1)};
     box.appendChild(d)})}
 async function reloadVoices(selectId){
-  const r=await(await fetch('/api/voices')).json();voices=r.voices;renderTabs();renderList();renderMine();
+  const r=await(await fetch('/api/voices')).json();voices=prepVoices(r.voices);
+  try{sessionStorage.setItem('vs_voices_v1',JSON.stringify(r))}catch(e){}
+  renderTabs();libDirty=true;renderList();renderMine();
   const v=selectId&&voices.find(x=>x.id===selectId);if(v){setCur(v);show('tts')}
 }
 /* video */
@@ -603,20 +653,28 @@ $('#vSplit').onclick=async()=>{
 };
 function voiceSpec(v){return{provider:v.provider,voice:v.id,style:($('#styleCustom').value.trim()||$('#stylePreset').value),rate:+$('#rate').value,pitch:+$('#pitch').value,volume:+$('#vol').value,model:$('#model').value,stability:+$('#stab').value,similarity:+$('#sim').value}}
 const SL={pending:'waiting',voice:'voice-over…',picture:'drawing…',render:'animating…',done:'done'};
+let lastVKey='';
 function renderJob(j){
+  const key=JSON.stringify([j.status,j.progress,j.message,j.error,j.scenes]);
+  if(key===lastVKey)return;lastVKey=key;
   const box=$('#vJob');
   const rows=j.scenes.map((s,i)=>`<div class="sst"><span>Scene ${i+1}${s.note?` <span class="mut">· ${esc(s.note)}</span>`:''}</span><span class="${s.state==='done'?'ok':'mut'}">${s.state==='done'?'✓ ':''}${SL[s.state]||s.state}</span></div>`).join('');
   let top=`<div class="mut" style="margin-bottom:8px">${esc(j.message||'')}</div><div class="bar"><div style="width:${Math.round((j.progress||0)*100)}%"></div></div>`;
   let end='';
   if(j.status==='running'||j.status==='queued')end=`<button class="btn ghost sm" id="vCancel" style="margin-top:12px">Cancel</button>`;
   if(j.status==='error')end=`<div class="err" style="margin-top:12px;color:#b42318;font-size:13px;word-break:break-word">${esc(j.error||'Failed')}</div>`;
-  if(j.status==='done')end=`<video controls playsinline src="/api/video/${j.id}/file" style="width:100%;max-width:${vAspect==='9:16'?'340px':'720px'};border-radius:14px;margin-top:14px;background:#000"></video>
-    <div class="row" style="margin-top:12px"><a class="btn" style="text-decoration:none" href="/api/video/${j.id}/file?download=1">Download MP4</a>${j.has_srt?`<a class="btn ghost" style="text-decoration:none" href="/api/video/${j.id}/srt">Subtitles (.srt)</a>`:''}<span class="mut">${j.duration}s · files are kept for a few hours, so download now</span></div>`;
+  if(j.status==='done'){
+    const vurl=j.video_url||`/api/video/${j.id}/file`;
+    const vdl=j.video_url?`href="${j.video_url}" download="scene-video.mp4"`:`href="/api/video/${j.id}/file?download=1"`;
+    const sdl=j.srt_url?`href="${j.srt_url}" download="scene-video.srt"`:`href="/api/video/${j.id}/srt"`;
+    end=`<video controls playsinline src="${vurl}" style="width:100%;max-width:${vAspect==='9:16'?'340px':'720px'};border-radius:14px;margin-top:14px;background:#000"></video>
+    <div class="row" style="margin-top:12px"><a class="btn" style="text-decoration:none" ${vdl}>Download MP4</a>${j.has_srt?`<a class="btn ghost" style="text-decoration:none" ${sdl}>Subtitles (.srt)</a>`:''}<span class="mut">${j.duration}s · download now</span></div>`;
+  }
   box.innerHTML=`<div class="card step"><b>${j.status==='done'?'Finished':j.status==='error'?'Failed':j.status==='cancelled'?'Cancelled':'Making your video'}</b>${top}<div style="margin-top:10px">${rows}</div>${end}</div>`;
   const c=$('#vCancel');if(c)c.onclick=async()=>{await fetch('/api/video/'+j.id,{method:'DELETE'});toast('Cancelling after this step…')};
 }
 function pollJob(id){
-  clearInterval(vTimer);vJobId=id;try{sessionStorage.setItem('vs_job',id)}catch(e){}
+  lastVKey='';clearInterval(vTimer);vJobId=id;try{sessionStorage.setItem('vs_job',id)}catch(e){}
   const tick=async()=>{
     let j;try{j=await(await fetch('/api/video/'+id)).json()}catch(e){return}
     if(!j.status){clearInterval(vTimer);vBusy=false;$('#vGo').disabled=false;$('#vJob').innerHTML='';try{sessionStorage.removeItem('vs_job')}catch(e){}return}
@@ -628,10 +686,12 @@ function pollJob(id){
 $('#vGo').onclick=async()=>{
   if(vBusy)return;if(!cur){toast('Pick a voice first',1);return}
   const scenes=vScenes.filter(s=>s.narration.trim());if(!scenes.length){toast('Add narration to at least one scene',1);return}
-  vBusy=true;$('#vGo').disabled=true;$('#vGo').innerHTML='<span class="spin"></span>Starting…';
+  vBusy=true;$('#vGo').disabled=true;$('#vGo').innerHTML='<span class="spin"></span>'+(tCfg?.vercel?'Making video…':'Starting…');
   try{
     const r=await fetch('/api/video',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({scenes,style:vStyle,aspect:vAspect,engine:vEngine,subtitles:$('#vSubs').checked,bible:$('#vBible').value,voice:voiceSpec(cur)})});
-    const d=await r.json();if(!r.ok)throw new Error(d.error);pollJob(d.id);
+    const d=await r.json();if(!r.ok)throw new Error(d.error);
+    if(d.job){lastVKey='';renderJob(d.job);vBusy=false;$('#vGo').disabled=false;$('#vGo').textContent='Make video'}
+    else pollJob(d.id);
   }catch(e){toast(e.message,1);vBusy=false;$('#vGo').disabled=false;$('#vGo').textContent='Make video'}
 };
 renderVScenes();
@@ -694,18 +754,24 @@ function tVoiceShow(){const e=$('#tVoice');if(e)e.textContent=cur?`${cur.name} (
 async function startTool(){
   if(tBusy)return;const T=TOOLS[tKind];const fd=new FormData();const params={};
   for(const el of $$('#tForm [data-k]')){
-    if(el.type==='file'){if(!el.files[0]){toast('Choose an MP3 file first',1);return}if(!/\.mp3$/i.test(el.files[0].name)){toast('Only MP3 files are accepted',1);return}if(el.files[0].size>100*1024*1024){toast('File is too big (limit 100 MB)',1);return}fd.append('file',el.files[0])}
+    if(el.type==='file'){if(!el.files[0]){toast('Choose an MP3 file first',1);return}if(!/\.mp3$/i.test(el.files[0].name)){toast('Only MP3 files are accepted',1);return}const lim=tCfg?.vercel?4.2*1024*1024:100*1024*1024;if(el.files[0].size>lim){toast(tCfg?.vercel?'On Vercel, files must be under 4.2 MB':'File is too big (limit 100 MB)',1);return}fd.append('file',el.files[0])}
     else if(el.type==='checkbox')params[el.dataset.k]=el.checked;
     else params[el.dataset.k]=el.value;
   }
   if(T.voice){if(!cur){toast('Pick a voice first',1);return}params.voice=voiceSpec(cur)}
   if(tKind==='audiobook'&&!params.text.trim()){toast('Paste some text first',1);return}
   fd.append('params',JSON.stringify(params));
-  tBusy=true;const b=$('#tGo');b.disabled=true;b.innerHTML='<span class="spin"></span>Starting…';
-  try{const r=await fetch('/api/tools/'+tKind,{method:'POST',body:fd});const d=await r.json();if(!r.ok)throw new Error(d.error||'Failed');tJobId=d.id;pollTool(d.id)}
+  tBusy=true;const b=$('#tGo');b.disabled=true;b.innerHTML='<span class="spin"></span>'+(tCfg?.vercel?'Working…':'Starting…');
+  try{const r=await fetch('/api/tools/'+tKind,{method:'POST',body:fd});const d=await r.json();if(!r.ok)throw new Error(d.error||'Failed');
+    if(d.job){lastTKey='';renderTool(d.job);tBusy=false;b.disabled=false;b.textContent=T.go}
+    else{tJobId=d.id;pollTool(d.id)}
+  }
   catch(e){toast(e.message,1);tBusy=false;b.disabled=false;b.textContent=T.go}
 }
+let lastTKey='';
 function renderTool(j){
+  const key=JSON.stringify([j.status,Math.round((j.progress||0)*100),j.message,j.error,(j.outputs||[]).length]);
+  if(key===lastTKey)return;lastTKey=key;
   const box=$('#tJob');const T=TOOLS[j.kind]||{};
   const aud=j.outputs.find(o=>o.mime.startsWith('audio/')),vid=j.outputs.find(o=>o.mime.startsWith('video/'));
   let h=`<div class="card step"><b>${j.status==='done'?'Finished':j.status==='error'?'Failed':j.status==='cancelled'?'Cancelled':'Working…'}</b><div class="mut" style="margin:6px 0 8px">${esc(j.message||'')}</div>`;
@@ -715,7 +781,7 @@ function renderTool(j){
     if(vid)h+=`<video controls playsinline src="${vid.url}" style="width:100%;max-width:560px;border-radius:12px;margin:8px 0;background:#000"></video>`;
     if(aud)h+=`<audio controls src="${aud.url}" style="width:100%;margin:8px 0"></audio>`;
     if(j.text)h+=`<textarea class="ta" id="tText" rows="8" readonly style="margin-top:8px"></textarea><div class="row" style="margin-top:8px"><button class="btn ghost sm" id="tCopy">Copy text</button></div>`;
-    h+=`<div class="row" style="margin-top:12px">${j.outputs.map(o=>`<a class="btn ghost" style="text-decoration:none;cursor:pointer" data-dl="${o.url}?download=1" data-name="${esc(o.name)}" href="${o.url}?download=1">${esc(o.label)}</a>`).join('')}</div><div class="mut" style="font-size:12px;margin-top:10px">Files are kept for a few hours, so download now.</div>`;
+    h+=`<div class="row" style="margin-top:12px">${j.outputs.map(o=>{const dl=o.url.startsWith('data:')?o.url:`${o.url}?download=1`;return`<a class="btn ghost" style="text-decoration:none;cursor:pointer" data-dl="${dl}" data-name="${esc(o.name)}" href="${dl}" download="${esc(o.name)}">${esc(o.label)}</a>`}).join('')}</div><div class="mut" style="font-size:12px;margin-top:10px">Download your files to keep them.</div>`;
   }
   box.innerHTML=h+'</div>';
   box.querySelectorAll('a[data-dl]').forEach(a=>a.onclick=e=>{e.preventDefault();saveUrl(a.dataset.dl,a.dataset.name)});
@@ -723,7 +789,7 @@ function renderTool(j){
   const c=$('#tCancel');if(c)c.onclick=async()=>{await fetch('/api/tools/job/'+j.id,{method:'DELETE'});toast('Cancelling after this step…')};
 }
 function pollTool(id){
-  clearInterval(tTimer);
+  lastTKey='';clearInterval(tTimer);
   const tick=async()=>{
     let j;try{const r=await fetch('/api/tools/job/'+id);if(r.status===404){clearInterval(tTimer);tJobId=null;tBusy=false;const b=$('#tGo');if(b){b.disabled=false;b.textContent=TOOLS[tKind].go}return}j=await r.json()}catch(e){return}
     renderTool(j);
@@ -731,21 +797,36 @@ function pollTool(id){
   };
   tTimer=setInterval(tick,1500);tick();
 }
+function applyVoices(r){
+  voices=prepVoices(r.voices||[]);eleven=!!r.eleven;gemini=!!r.gemini;$('#gemHint').style.display=gemini?'none':'';if(gemini&&src==='all')src='gemini';
+  const langs=[...new Set(voices.map(v=>v._lc))].filter(l=>l!=='multi').sort((a,b)=>lname(a).localeCompare(lname(b)));
+  const prevLang=$('#lang').value;
+  $('#lang').innerHTML='<option value="">All languages</option>'+langs.map(l=>`<option value="${l}">${lname(l)}</option>`).join('');
+  $('#lang').value=prevLang||(langs.includes('te')?'te':'');
+  let s=null;try{s=localStorage.getItem('voice')}catch(e){}
+  const v=voices.find(x=>x.provider+':'+x.id===s)||voices.find(x=>x.featured)||voices.find(x=>x.locale==='te-IN')||voices[0];
+  if(v)setCur(v);else $('#cur').innerHTML='<div class="nm">No voices loaded</div>';
+  renderTabs();libDirty=true;renderList();renderMine();vVoiceShow();tVoiceShow();
+}
 /* init */
 (async()=>{
-  try{
-    const r=await(await fetch('/api/voices')).json();voices=r.voices;eleven=r.eleven;gemini=r.gemini;$('#gemHint').style.display=gemini?'none':'';if(gemini)src='gemini';
-    r.errors.forEach(e=>console.warn(e));
-    const langs=[...new Set(voices.map(v=>lc(v.locale)))].filter(l=>l!=='multi').sort((a,b)=>lname(a).localeCompare(lname(b)));
-    $('#lang').innerHTML='<option value="">All languages</option>'+langs.map(l=>`<option value="${l}">${lname(l)}</option>`).join('');
-    $('#lang').value=langs.includes('te')?'te':'';
-    let s=null;try{s=localStorage.getItem('voice')}catch(e){}
-    const v=voices.find(x=>x.provider+':'+x.id===s)||voices.find(x=>x.featured)||voices.find(x=>x.locale==='te-IN')||voices[0];
-    if(v)setCur(v);else $('#cur').innerHTML='<div class="nm">No voices loaded</div>';
-  }catch(e){toast('Could not load voices',1);$('#cur').innerHTML='<div class="nm">No voices loaded</div>'}
-  renderTabs();renderList();renderMine();vVoiceShow();tVoiceShow();
-  try{tCfg=await(await fetch('/api/tools/config')).json()}catch(e){}
-  try{const c=await(await fetch('/api/video/config')).json();$('#vWarn').style.display=c.gemini?'none':''}catch(e){}
+  // Instant boot from session cache while fresh data fetches in parallel
+  let hadCache=false;
+  try{const cached=JSON.parse(sessionStorage.getItem('vs_voices_v1')||'null');if(cached&&cached.voices?.length){applyVoices(cached);hadCache=true}}catch(e){}
+  const [vr,tr,vidr]=await Promise.allSettled([
+    fetch('/api/voices').then(r=>r.json()),
+    fetch('/api/tools/config').then(r=>r.json()),
+    fetch('/api/video/config').then(r=>r.json())
+  ]);
+  if(vr.status==='fulfilled'&&vr.value?.voices){
+    applyVoices(vr.value);
+    (vr.value.errors||[]).forEach(e=>console.warn(e));
+    try{sessionStorage.setItem('vs_voices_v1',JSON.stringify(vr.value))}catch(e){}
+  }else if(!hadCache){
+    toast('Could not load voices',1);$('#cur').innerHTML='<div class="nm">No voices loaded</div>';
+  }
+  if(tr.status==='fulfilled')tCfg=tr.value;
+  if(vidr.status==='fulfilled')$('#vWarn').style.display=vidr.value.gemini?'none':'';
   try{const j=sessionStorage.getItem('vs_job');if(j){vBusy=true;$('#vGo').disabled=true;pollJob(j)}}catch(e){}
   if(location.hash==='#clone')show('clone');
 })();
